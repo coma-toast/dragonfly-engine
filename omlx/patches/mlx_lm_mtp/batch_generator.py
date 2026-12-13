@@ -824,6 +824,7 @@ class _MtpStats:
     repo_ngram_cycles: int = 0
     repo_ngram_drafted: int = 0
     repo_ngram_accepted: int = 0
+    repo_ngram_full_accepts: int = 0
     # Component-level timings. Help diagnose where MTP overhead comes from
     # when accept rate is healthy but wall-clock throughput isn't.
     backbone_ms: float = 0.0  # cumulative time inside the 2-token verify forward
@@ -5355,14 +5356,38 @@ def _run_verify_cycle_chain(
 
     # --- stats ---
     state.stats.cycles += 1
+    uid = gen_batch.uids[0] if getattr(gen_batch, "uids", None) else getattr(state, "uid", None)
     if copy_cycle:
         state.stats.copy_cycles += 1
         state.stats.copy_drafted += k
         state.stats.copy_accepted += m
-        if getattr(state.context_copy, "last_source", None) == "repo":
+        copy_source = getattr(state.context_copy, "last_source", None)
+        if copy_source == "repo":
+            key_len = getattr(state.context_copy, "last_repo_key_len", None)
+            full_acc = k > 0 and m == k
             state.stats.repo_ngram_cycles += 1
             state.stats.repo_ngram_drafted += k
             state.stats.repo_ngram_accepted += m
+            if full_acc:
+                state.stats.repo_ngram_full_accepts += 1
+            _repo_ngram.record_uid_cycle(
+                gen_batch.model,
+                uid,
+                source="repo",
+                drafted=k,
+                accepted=m,
+                key_len=key_len,
+                full_accept=full_acc,
+            )
+        else:
+            _repo_ngram.record_uid_cycle(
+                gen_batch.model,
+                uid,
+                source="context",
+                drafted=k,
+                accepted=m,
+                full_accept=(k > 0 and m == k),
+            )
         state.context_copy.observe(m, k)
     else:
         # A batch policy can lower state.depth below the drafts a row holds.
@@ -5378,6 +5403,14 @@ def _run_verify_cycle_chain(
             else:
                 break
         state.stats.accepts += m
+        _repo_ngram.record_uid_cycle(
+            gen_batch.model,
+            uid,
+            source="mtp",
+            drafted=k,
+            accepted=m,
+            full_accept=(k > 0 and m == k),
+        )
     if m < k:
         state.stats.rejects += 1
     state.stats.sample_ms += (time.perf_counter() - t0) * 1000

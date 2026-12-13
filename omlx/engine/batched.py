@@ -1257,6 +1257,7 @@ class BatchedEngine(BaseEngine):
             tool_calls=output.tool_calls,
             logprobs=output.logprobs,
             cached_tokens=output.cached_tokens,
+            repo_ngram_stats=getattr(output, "repo_ngram_stats", None),
             first_token_at=output.first_token_at,
         )
 
@@ -1373,6 +1374,7 @@ class BatchedEngine(BaseEngine):
                     tool_calls=output.tool_calls,
                     logprobs=output.logprobs,
                     cached_tokens=output.cached_tokens,
+                    repo_ngram_stats=getattr(output, "repo_ngram_stats", None),
                     generated_at=getattr(output, "generated_at", None),
                     generated_until=getattr(output, "generated_until", None),
                     first_token_at=getattr(output, "first_token_at", None),

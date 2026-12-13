@@ -461,6 +461,8 @@ class RequestOutput:
     logprobs: Optional[List[TokenLogprob]] = None
     # Prefix cache stats
     cached_tokens: int = 0
+    # Per-request dynamic repo N-gram speculative drafting telemetry
+    repo_ngram_stats: Optional[Dict[str, Any]] = None
     # Error message (set when engine encounters an unrecoverable error)
     error: Optional[str] = None
     # Structured internal error classification for API-layer mapping.

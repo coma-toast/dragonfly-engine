@@ -217,6 +217,8 @@ class GenerationOutput:
     logprobs: Optional[List[TokenLogprob]] = None
     # Prefix cache stats
     cached_tokens: int = 0
+    # Per-request dynamic repo N-gram speculative drafting telemetry
+    repo_ngram_stats: Optional[Dict[str, Any]] = None
     # Optional engine-native throughput stats. Diffusion models report
     # generation after prefill separately from end-to-end request time.
     prompt_tps: float = 0.0

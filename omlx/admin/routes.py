@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 import requests
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from packaging.version import InvalidVersion, Version
 from pydantic import (
@@ -7645,6 +7645,17 @@ async def get_server_stats(
         global_settings,
         model_filter=model,
     )
+    repo_ngram_totals: dict[str, Any] = {}
+    try:
+        from ..patches.mlx_lm_mtp.repo_ngram import get_repo_ngram_manager
+
+        repo_ngram_totals = get_repo_ngram_manager().analytics_summary(
+            top_k=0,
+            include_recent=False,
+            include_disk=False,
+        )["totals"]
+    except Exception:
+        repo_ngram_totals = {}
 
     return {
         **snapshot,
@@ -7656,7 +7667,43 @@ async def get_server_stats(
         "engines": _get_engine_info(),
         "active_models": active_models_data,
         "runtime_cache": runtime_cache_data,
+        "repo_ngram": repo_ngram_totals,
     }
+
+
+@router.get("/api/ngram/stats")
+async def get_repo_ngram_stats(
+    repo_id: str = "",
+    top_k: int = Query(default=10, ge=0, le=100),
+    include_recent: bool = True,
+    include_disk: bool = True,
+    is_admin: bool = Depends(require_admin),
+):
+    """Return dynamic per-repo N-gram effectiveness analytics."""
+    from ..patches.mlx_lm_mtp.repo_ngram import get_repo_ngram_manager
+
+    return get_repo_ngram_manager().analytics_summary(
+        repo_id=repo_id,
+        top_k=top_k,
+        include_recent=include_recent,
+        include_disk=include_disk,
+    )
+
+
+@router.post("/api/ngram/stats/reset")
+async def reset_repo_ngram_stats(
+    repo_id: str = "",
+    clear_entries: bool = False,
+    is_admin: bool = Depends(require_admin),
+):
+    """Reset dynamic per-repo N-gram analytics counters (and optionally entries)."""
+    from ..patches.mlx_lm_mtp.repo_ngram import get_repo_ngram_manager
+
+    tables_reset = get_repo_ngram_manager().reset_analytics(
+        repo_id=repo_id,
+        clear_entries=clear_entries,
+    )
+    return {"status": "ok", "tables_reset": tables_reset}
 
 
 @router.get("/api/activity")

@@ -20,16 +20,18 @@ repository across turns and requests. Unlike ``ContextCopy``'s per-request
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import logging
 import math
 import os
 import re
+import sys
 import threading
 import time
-from collections import OrderedDict
-from dataclasses import dataclass
+from collections import OrderedDict, deque
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -207,12 +209,47 @@ class RepoNgramTable:
         # Telemetry counters
         self.total_ingests = 0
         self.total_lookups = 0
+        self.lookup_matches = 0
         self.total_hits = 0
+        self.full_accepts = 0
+        self.partial_accepts = 0
         self.total_misses = 0
+        self.wide_proposals = 0
+        self.narrow_proposals = 0
         self.total_proposed_tokens = 0
         self.total_accepted_tokens = 0
+        self.ttl_extensions = 0
+        self.miss_pruned = 0
         self.evictions = 0
         self.expired_pruned = 0
+        self.requests_served = 0
+        self.total_completion_tokens = 0
+        self.total_context_copy_cycles = 0
+        self.total_context_copy_drafted = 0
+        self.total_context_copy_accepted = 0
+        self.total_mtp_head_cycles = 0
+        self.total_mtp_head_drafted = 0
+        self.total_mtp_head_accepted = 0
+        self._by_order: Dict[int, Dict[str, int]] = {}
+        self._recent_requests: deque[Dict[str, Any]] = deque(maxlen=50)
+
+    @staticmethod
+    def _new_order_counters() -> Dict[str, int]:
+        return {
+            "proposals": 0,
+            "hits": 0,
+            "full_accepts": 0,
+            "misses": 0,
+            "proposed_tokens": 0,
+            "accepted_tokens": 0,
+        }
+
+    def _order_bucket_locked(self, n: int) -> Dict[str, int]:
+        bucket = self._by_order.get(n)
+        if bucket is None:
+            bucket = self._new_order_counters()
+            self._by_order[n] = bucket
+        return bucket
 
     def __len__(self) -> int:
         with self._lock:
@@ -478,6 +515,13 @@ class RepoNgramTable:
             drafts = list(best_entry.continuation[:take])
             if len(drafts) < cfg.min_continuation:
                 return [], None
+            self.lookup_matches += 1
+            if len(drafts) > cfg.narrow_copy:
+                self.wide_proposals += 1
+            else:
+                self.narrow_proposals += 1
+            self._order_bucket_locked(best_key_len)["proposals"] += 1
+            self._dirty = True
             return drafts, (best_key, best_entry.continuation)
 
     def observe_hit(
@@ -492,14 +536,26 @@ class RepoNgramTable:
         cfg = self.config
         accepted_i = max(0, int(accepted))
         drafted_i = max(0, int(drafted))
+        key_len = len(key)
 
         with self._lock:
             self.total_proposed_tokens += drafted_i
             self.total_accepted_tokens += accepted_i
+            order_stats = self._order_bucket_locked(key_len)
+            order_stats["proposed_tokens"] += drafted_i
+            order_stats["accepted_tokens"] += accepted_i
+
             if accepted_i > 0:
                 self.total_hits += 1
+                order_stats["hits"] += 1
+                if drafted_i > 0 and accepted_i >= drafted_i:
+                    self.full_accepts += 1
+                    order_stats["full_accepts"] += 1
+                else:
+                    self.partial_accepts += 1
             else:
                 self.total_misses += 1
+                order_stats["misses"] += 1
 
             bucket = self._buckets.get(key)
             if not bucket:
@@ -520,6 +576,8 @@ class RepoNgramTable:
             self._dirty = True
 
             if accepted_i > 0:
+                prev_ttl = target.ttl_s
+                prev_exp = target.expires_at
                 target.hits += 1
                 target.consecutive_misses = 0
                 target.last_hit_at = now
@@ -529,11 +587,14 @@ class RepoNgramTable:
                     target.ttl_s + cfg.hit_ttl_boost_s * (1.0 + ratio),
                 )
                 target.expires_at = max(target.expires_at, now + target.ttl_s)
+                if target.ttl_s > prev_ttl or target.expires_at > prev_exp:
+                    self.ttl_extensions += 1
             else:
                 target.consecutive_misses += 1
                 if target.consecutive_misses >= cfg.max_consecutive_misses:
                     bucket.remove(target)
                     self._total_entries = max(0, self._total_entries - 1)
+                    self.miss_pruned += 1
                     if not bucket:
                         self._buckets.pop(key, None)
 
@@ -577,6 +638,33 @@ class RepoNgramTable:
                     "max_continuation": self.config.max_continuation,
                 },
                 "entries": entries_payload,
+                "analytics": {
+                    "total_ingests": self.total_ingests,
+                    "total_lookups": self.total_lookups,
+                    "lookup_matches": self.lookup_matches,
+                    "total_hits": self.total_hits,
+                    "full_accepts": self.full_accepts,
+                    "partial_accepts": self.partial_accepts,
+                    "total_misses": self.total_misses,
+                    "wide_proposals": self.wide_proposals,
+                    "narrow_proposals": self.narrow_proposals,
+                    "total_proposed_tokens": self.total_proposed_tokens,
+                    "total_accepted_tokens": self.total_accepted_tokens,
+                    "ttl_extensions": self.ttl_extensions,
+                    "miss_pruned": self.miss_pruned,
+                    "evictions": self.evictions,
+                    "expired_pruned": self.expired_pruned,
+                    "requests_served": self.requests_served,
+                    "total_completion_tokens": self.total_completion_tokens,
+                    "total_context_copy_cycles": self.total_context_copy_cycles,
+                    "total_context_copy_drafted": self.total_context_copy_drafted,
+                    "total_context_copy_accepted": self.total_context_copy_accepted,
+                    "total_mtp_head_cycles": self.total_mtp_head_cycles,
+                    "total_mtp_head_drafted": self.total_mtp_head_drafted,
+                    "total_mtp_head_accepted": self.total_mtp_head_accepted,
+                    "by_order": {str(k): dict(v) for k, v in self._by_order.items()},
+                    "recent_requests": list(self._recent_requests),
+                },
             }
 
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -667,12 +755,327 @@ class RepoNgramTable:
             for key in list(table._buckets.keys()):
                 table._trim_bucket_locked(key, len(key), now)
             table._evict_if_needed_locked(now)
+
+            raw_analytics = data.get("analytics")
+            if isinstance(raw_analytics, dict):
+                int_fields = (
+                    "total_ingests",
+                    "total_lookups",
+                    "lookup_matches",
+                    "total_hits",
+                    "full_accepts",
+                    "partial_accepts",
+                    "total_misses",
+                    "wide_proposals",
+                    "narrow_proposals",
+                    "total_proposed_tokens",
+                    "total_accepted_tokens",
+                    "ttl_extensions",
+                    "miss_pruned",
+                    "evictions",
+                    "requests_served",
+                    "total_completion_tokens",
+                    "total_context_copy_cycles",
+                    "total_context_copy_drafted",
+                    "total_context_copy_accepted",
+                    "total_mtp_head_cycles",
+                    "total_mtp_head_drafted",
+                    "total_mtp_head_accepted",
+                )
+                for field_name in int_fields:
+                    if field_name in raw_analytics:
+                        setattr(
+                            table,
+                            field_name,
+                            max(0, int(raw_analytics[field_name])),
+                        )
+                if "expired_pruned" in raw_analytics:
+                    table.expired_pruned += max(
+                        0, int(raw_analytics["expired_pruned"])
+                    )
+                raw_by_order = raw_analytics.get("by_order")
+                if isinstance(raw_by_order, dict):
+                    for k_str, counters in raw_by_order.items():
+                        if not isinstance(counters, dict):
+                            continue
+                        n_key = int(k_str)
+                        ob = table._order_bucket_locked(n_key)
+                        for stat_name in ob:
+                            if stat_name in counters:
+                                ob[stat_name] = max(0, int(counters[stat_name]))
+                raw_recent = raw_analytics.get("recent_requests")
+                if isinstance(raw_recent, list):
+                    for item in raw_recent[-50:]:
+                        if isinstance(item, dict):
+                            table._recent_requests.append(dict(item))
+
             table._dirty = False
             table._last_saved_at = now
         except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
             logger.warning("Ignoring corrupt repo ngram snapshot %s: %s", target, exc)
             return cls(repo_id, vocab_key, config=config, clock=clock)
         return table
+
+    def record_request_summary(self, summary: Dict[str, Any]) -> None:
+        """Record one completed request's speculative summary on this repo table."""
+        now = self._clock()
+        entry = dict(summary)
+        entry.setdefault("timestamp", now)
+        with self._lock:
+            self.requests_served += 1
+            self.total_completion_tokens += max(
+                0, int(entry.get("completion_tokens", 0) or 0)
+            )
+            self.total_context_copy_cycles += max(
+                0, int(entry.get("context_copy_cycles", 0) or 0)
+            )
+            self.total_context_copy_drafted += max(
+                0, int(entry.get("context_copy_drafted", 0) or 0)
+            )
+            self.total_context_copy_accepted += max(
+                0, int(entry.get("context_copy_accepted", 0) or 0)
+            )
+            self.total_mtp_head_cycles += max(
+                0, int(entry.get("mtp_head_cycles", 0) or 0)
+            )
+            self.total_mtp_head_drafted += max(
+                0, int(entry.get("mtp_head_drafted", 0) or 0)
+            )
+            self.total_mtp_head_accepted += max(
+                0, int(entry.get("mtp_head_accepted", 0) or 0)
+            )
+            self._recent_requests.append(entry)
+            self._dirty = True
+
+    def _top_entries_locked(self, top_k: int, now: float) -> List[Dict[str, Any]]:
+        if top_k <= 0:
+            return []
+        min_n = self.config.min_n
+        ranked: List[Tuple[Tuple[int, int, float], int, Tuple[int, ...], NgramEntry]] = []
+        for key, bucket in self._buckets.items():
+            key_len = len(key)
+            for entry in bucket:
+                if entry.is_expired(now):
+                    continue
+                score = entry.priority_score(key_len, min_n, now)
+                ranked.append(
+                    (
+                        (entry.hits, entry.accepted_tokens, score),
+                        key_len,
+                        key,
+                        entry,
+                    )
+                )
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        out: List[Dict[str, Any]] = []
+        for (_, _, score), key_len, key, entry in ranked[:top_k]:
+            accept_rate = (
+                entry.accepted_tokens / entry.proposed_tokens
+                if entry.proposed_tokens > 0
+                else 0.0
+            )
+            out.append(
+                {
+                    "key_len": key_len,
+                    "cont_len": len(entry.continuation),
+                    "key_tokens": list(key),
+                    "continuation_tokens": list(entry.continuation),
+                    "occurrences": entry.occurrences,
+                    "hits": entry.hits,
+                    "accepted_tokens": entry.accepted_tokens,
+                    "proposed_tokens": entry.proposed_tokens,
+                    "accept_rate": round(accept_rate, 4),
+                    "consecutive_misses": entry.consecutive_misses,
+                    "ttl_s": round(entry.ttl_s, 2),
+                    "remaining_ttl_s": round(max(0.0, entry.expires_at - now), 2),
+                    "priority_score": round(score, 4),
+                }
+            )
+        return out
+
+    def top_entries(self, top_k: int = 10) -> List[Dict[str, Any]]:
+        """Return top ``top_k`` active N-gram entries ranked by verified effectiveness."""
+        now = self._clock()
+        with self._lock:
+            return self._top_entries_locked(top_k, now)
+
+    def _ttl_health_locked(self, now: float) -> Dict[str, Any]:
+        cfg = self.config
+        live_count = 0
+        boosted = 0
+        ttl_sum = 0.0
+        max_active_ttl = 0.0
+        rem_sum = 0.0
+        for bucket in self._buckets.values():
+            for entry in bucket:
+                if entry.is_expired(now):
+                    continue
+                live_count += 1
+                if entry.ttl_s > cfg.base_ttl_s:
+                    boosted += 1
+                ttl_sum += entry.ttl_s
+                if entry.ttl_s > max_active_ttl:
+                    max_active_ttl = entry.ttl_s
+                rem_sum += max(0.0, entry.expires_at - now)
+        return {
+            "base_ttl_s": cfg.base_ttl_s,
+            "max_ttl_s": cfg.max_ttl_s,
+            "live_entries": live_count,
+            "boosted_entries": boosted,
+            "boosted_share": round(boosted / live_count, 4) if live_count else 0.0,
+            "avg_ttl_s": round(ttl_sum / live_count, 2) if live_count else 0.0,
+            "max_active_ttl_s": round(max_active_ttl, 2),
+            "avg_remaining_ttl_s": round(rem_sum / live_count, 2) if live_count else 0.0,
+            "ttl_extensions": self.ttl_extensions,
+            "expired_pruned": self.expired_pruned,
+            "miss_pruned": self.miss_pruned,
+            "evictions": self.evictions,
+        }
+
+    def ttl_health(self) -> Dict[str, Any]:
+        """Return TTL extension and pruning health metrics."""
+        now = self._clock()
+        with self._lock:
+            return self._ttl_health_locked(now)
+
+    def analytics(
+        self, *, top_k: int = 10, include_recent: bool = True
+    ) -> Dict[str, Any]:
+        """Return full effectiveness analytics for this repository table."""
+        now = self._clock()
+        with self._lock:
+            live_by_order: Dict[int, int] = {}
+            for key, bucket in self._buckets.items():
+                n = len(key)
+                live_n = sum(1 for e in bucket if not e.is_expired(now))
+                if live_n:
+                    live_by_order[n] = live_by_order.get(n, 0) + live_n
+
+            all_orders = sorted(set(live_by_order.keys()) | set(self._by_order.keys()))
+            by_order: Dict[int, Dict[str, Any]] = {}
+            for n in all_orders:
+                c = self._by_order.get(n, self._new_order_counters())
+                prop = c["proposed_tokens"]
+                acc = c["accepted_tokens"]
+                hits_n = c["hits"]
+                by_order[n] = {
+                    "entries": live_by_order.get(n, 0),
+                    "proposals": c["proposals"],
+                    "hits": hits_n,
+                    "full_accepts": c["full_accepts"],
+                    "misses": c["misses"],
+                    "proposed_tokens": prop,
+                    "accepted_tokens": acc,
+                    "accept_rate": round(acc / prop, 4) if prop > 0 else 0.0,
+                    "avg_accepted_length": (
+                        round(acc / hits_n, 2) if hits_n > 0 else 0.0
+                    ),
+                }
+
+            verify_cycles = self.total_hits + self.total_misses
+            lookup_hit_rate = (
+                self.lookup_matches / self.total_lookups
+                if self.total_lookups > 0
+                else 0.0
+            )
+            verify_hit_rate = (
+                self.total_hits / verify_cycles if verify_cycles > 0 else 0.0
+            )
+            token_accept_rate = (
+                self.total_accepted_tokens / self.total_proposed_tokens
+                if self.total_proposed_tokens > 0
+                else 0.0
+            )
+            avg_draft_length = (
+                self.total_proposed_tokens / verify_cycles
+                if verify_cycles > 0
+                else 0.0
+            )
+            avg_accepted_length = (
+                self.total_accepted_tokens / self.total_hits
+                if self.total_hits > 0
+                else 0.0
+            )
+            token_share = (
+                min(1.0, self.total_accepted_tokens / self.total_completion_tokens)
+                if self.total_completion_tokens > 0
+                else 0.0
+            )
+
+            report: Dict[str, Any] = {
+                "repo_id": self.repo_id,
+                "vocab_key": self.vocab_key,
+                "total_entries": self._total_entries,
+                "unique_keys": len(self._buckets),
+                "requests_served": self.requests_served,
+                "total_completion_tokens": self.total_completion_tokens,
+                "total_ingests": self.total_ingests,
+                "total_lookups": self.total_lookups,
+                "lookup_matches": self.lookup_matches,
+                "lookup_hit_rate": round(lookup_hit_rate, 4),
+                "verify_cycles": verify_cycles,
+                "total_hits": self.total_hits,
+                "full_accepts": self.full_accepts,
+                "partial_accepts": self.partial_accepts,
+                "total_misses": self.total_misses,
+                "verify_hit_rate": round(verify_hit_rate, 4),
+                "wide_proposals": self.wide_proposals,
+                "narrow_proposals": self.narrow_proposals,
+                "total_proposed_tokens": self.total_proposed_tokens,
+                "total_accepted_tokens": self.total_accepted_tokens,
+                "token_accept_rate": round(token_accept_rate, 4),
+                "saved_decode_steps": self.total_accepted_tokens,
+                "avg_draft_length": round(avg_draft_length, 2),
+                "avg_accepted_length": round(avg_accepted_length, 2),
+                "repo_ngram_token_share": round(token_share, 4),
+                "comparison": {
+                    "repo_ngram_cycles": verify_cycles,
+                    "repo_ngram_accepted": self.total_accepted_tokens,
+                    "context_copy_cycles": self.total_context_copy_cycles,
+                    "context_copy_accepted": self.total_context_copy_accepted,
+                    "mtp_head_cycles": self.total_mtp_head_cycles,
+                    "mtp_head_accepted": self.total_mtp_head_accepted,
+                },
+                "by_order": by_order,
+                "ttl_health": self._ttl_health_locked(now),
+                "top_entries": self._top_entries_locked(top_k, now) if top_k > 0 else [],
+            }
+            if include_recent:
+                report["recent_requests"] = list(self._recent_requests)
+            return report
+
+    def reset_analytics(self, *, clear_entries: bool = False) -> None:
+        """Reset cumulative analytics counters and optionally clear stored N-grams."""
+        with self._lock:
+            self.total_ingests = 0
+            self.total_lookups = 0
+            self.lookup_matches = 0
+            self.total_hits = 0
+            self.full_accepts = 0
+            self.partial_accepts = 0
+            self.total_misses = 0
+            self.wide_proposals = 0
+            self.narrow_proposals = 0
+            self.total_proposed_tokens = 0
+            self.total_accepted_tokens = 0
+            self.ttl_extensions = 0
+            self.miss_pruned = 0
+            self.evictions = 0
+            self.expired_pruned = 0
+            self.requests_served = 0
+            self.total_completion_tokens = 0
+            self.total_context_copy_cycles = 0
+            self.total_context_copy_drafted = 0
+            self.total_context_copy_accepted = 0
+            self.total_mtp_head_cycles = 0
+            self.total_mtp_head_drafted = 0
+            self.total_mtp_head_accepted = 0
+            self._by_order.clear()
+            self._recent_requests.clear()
+            if clear_entries:
+                self._buckets.clear()
+                self._total_entries = 0
+            self._dirty = True
 
     def stats(self) -> Dict[str, Any]:
         """Return diagnostic metrics and N-gram order distribution."""
@@ -687,6 +1090,7 @@ class RepoNgramTable:
                 if self.total_proposed_tokens > 0
                 else 0.0
             )
+            verify_cycles = self.total_hits + self.total_misses
             return {
                 "repo_id": self.repo_id,
                 "vocab_key": self.vocab_key,
@@ -695,15 +1099,161 @@ class RepoNgramTable:
                 "keys_by_order": dict(sorted(keys_by_order.items())),
                 "total_ingests": self.total_ingests,
                 "total_lookups": self.total_lookups,
+                "lookup_matches": self.lookup_matches,
                 "total_hits": self.total_hits,
+                "full_accepts": self.full_accepts,
+                "partial_accepts": self.partial_accepts,
                 "total_misses": self.total_misses,
+                "verify_cycles": verify_cycles,
+                "wide_proposals": self.wide_proposals,
+                "narrow_proposals": self.narrow_proposals,
                 "total_proposed_tokens": self.total_proposed_tokens,
                 "total_accepted_tokens": self.total_accepted_tokens,
                 "accept_rate": accept_rate,
+                "ttl_extensions": self.ttl_extensions,
+                "miss_pruned": self.miss_pruned,
                 "evictions": self.evictions,
                 "expired_pruned": self.expired_pruned,
+                "requests_served": self.requests_served,
                 "now": now,
             }
+
+
+def _aggregate_repo_reports(reports: List[Dict[str, Any]]) -> Dict[str, Any]:
+    reports_sorted = sorted(
+        reports,
+        key=lambda r: (r.get("total_accepted_tokens", 0), r.get("total_hits", 0)),
+        reverse=True,
+    )
+    merged_by_order: Dict[int, Dict[str, Any]] = {}
+    totals: Dict[str, Any] = {
+        "repo_count": len(reports_sorted),
+        "total_entries": 0,
+        "unique_keys": 0,
+        "requests_served": 0,
+        "total_completion_tokens": 0,
+        "total_ingests": 0,
+        "total_lookups": 0,
+        "lookup_matches": 0,
+        "verify_cycles": 0,
+        "total_hits": 0,
+        "full_accepts": 0,
+        "partial_accepts": 0,
+        "total_misses": 0,
+        "wide_proposals": 0,
+        "narrow_proposals": 0,
+        "total_proposed_tokens": 0,
+        "total_accepted_tokens": 0,
+        "saved_decode_steps": 0,
+        "ttl_extensions": 0,
+        "miss_pruned": 0,
+        "evictions": 0,
+        "expired_pruned": 0,
+        "boosted_entries": 0,
+        "live_entries": 0,
+    }
+    comp = {
+        "repo_ngram_cycles": 0,
+        "repo_ngram_accepted": 0,
+        "context_copy_cycles": 0,
+        "context_copy_accepted": 0,
+        "mtp_head_cycles": 0,
+        "mtp_head_accepted": 0,
+    }
+
+    for rep in reports_sorted:
+        for k in (
+            "total_entries",
+            "unique_keys",
+            "requests_served",
+            "total_completion_tokens",
+            "total_ingests",
+            "total_lookups",
+            "lookup_matches",
+            "verify_cycles",
+            "total_hits",
+            "full_accepts",
+            "partial_accepts",
+            "total_misses",
+            "wide_proposals",
+            "narrow_proposals",
+            "total_proposed_tokens",
+            "total_accepted_tokens",
+            "saved_decode_steps",
+        ):
+            totals[k] += int(rep.get(k, 0) or 0)
+        ttl_h = rep.get("ttl_health") or {}
+        totals["ttl_extensions"] += int(ttl_h.get("ttl_extensions", 0) or 0)
+        totals["miss_pruned"] += int(ttl_h.get("miss_pruned", 0) or 0)
+        totals["evictions"] += int(ttl_h.get("evictions", 0) or 0)
+        totals["expired_pruned"] += int(ttl_h.get("expired_pruned", 0) or 0)
+        totals["boosted_entries"] += int(ttl_h.get("boosted_entries", 0) or 0)
+        totals["live_entries"] += int(ttl_h.get("live_entries", 0) or 0)
+
+        rep_comp = rep.get("comparison") or {}
+        for ck in comp:
+            comp[ck] += int(rep_comp.get(ck, 0) or 0)
+
+        for n_raw, oc in (rep.get("by_order") or {}).items():
+            n = int(n_raw)
+            dest = merged_by_order.setdefault(
+                n,
+                {
+                    "entries": 0,
+                    "proposals": 0,
+                    "hits": 0,
+                    "full_accepts": 0,
+                    "misses": 0,
+                    "proposed_tokens": 0,
+                    "accepted_tokens": 0,
+                },
+            )
+            for fk in dest:
+                dest[fk] += int(oc.get(fk, 0) or 0)
+
+    for n, dest in merged_by_order.items():
+        prop = dest["proposed_tokens"]
+        acc = dest["accepted_tokens"]
+        hits_n = dest["hits"]
+        dest["accept_rate"] = round(acc / prop, 4) if prop > 0 else 0.0
+        dest["avg_accepted_length"] = round(acc / hits_n, 2) if hits_n > 0 else 0.0
+
+    totals["lookup_hit_rate"] = (
+        round(totals["lookup_matches"] / totals["total_lookups"], 4)
+        if totals["total_lookups"] > 0
+        else 0.0
+    )
+    totals["verify_hit_rate"] = (
+        round(totals["total_hits"] / totals["verify_cycles"], 4)
+        if totals["verify_cycles"] > 0
+        else 0.0
+    )
+    totals["token_accept_rate"] = (
+        round(totals["total_accepted_tokens"] / totals["total_proposed_tokens"], 4)
+        if totals["total_proposed_tokens"] > 0
+        else 0.0
+    )
+    totals["avg_accepted_length"] = (
+        round(totals["total_accepted_tokens"] / totals["total_hits"], 2)
+        if totals["total_hits"] > 0
+        else 0.0
+    )
+    totals["repo_ngram_token_share"] = (
+        round(
+            min(1.0, totals["total_accepted_tokens"] / totals["total_completion_tokens"]),
+            4,
+        )
+        if totals["total_completion_tokens"] > 0
+        else 0.0
+    )
+    totals["boosted_share"] = (
+        round(totals["boosted_entries"] / totals["live_entries"], 4)
+        if totals["live_entries"] > 0
+        else 0.0
+    )
+    totals["comparison"] = comp
+    totals["by_order"] = dict(sorted(merged_by_order.items()))
+    return {"totals": totals, "repos": reports_sorted}
 
 
 class RepoNgramManager:
@@ -757,6 +1307,78 @@ class RepoNgramManager:
                 self._tables.move_to_end((vocab_key, repo_id))
             return table
 
+    def analytics_summary(
+        self,
+        *,
+        repo_id: str = "",
+        top_k: int = 10,
+        include_recent: bool = True,
+        include_disk: bool = False,
+        cache_dir: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """Aggregate effectiveness analytics across resident and optional disk tables."""
+        tables: List[RepoNgramTable] = []
+        seen_keys: set[Tuple[str, str]] = set()
+        with self._lock:
+            for (vk, rid), tbl in self._tables.items():
+                seen_keys.add((vk, rid))
+                if repo_id and rid != repo_id:
+                    continue
+                tables.append(tbl)
+
+        if include_disk:
+            scan_dir = Path(cache_dir) if cache_dir is not None else DEFAULT_CACHE_DIR
+            if scan_dir.exists() and scan_dir.is_dir():
+                for snap_path in sorted(scan_dir.glob("*.json")):
+                    try:
+                        with snap_path.open("r", encoding="utf-8") as fh:
+                            meta = json.load(fh)
+                        if not isinstance(meta, dict):
+                            continue
+                        rid = str(meta.get("repo_id") or "")
+                        vk = str(meta.get("vocab_key") or "")
+                        if not rid or not vk or (vk, rid) in seen_keys:
+                            continue
+                        if repo_id and rid != repo_id:
+                            continue
+                        raw_cfg = meta.get("config") if isinstance(meta.get("config"), dict) else {}
+                        cfg = RepoNgramConfig(
+                            min_n=raw_cfg.get("min_n", DEFAULT_MIN_N),
+                            max_n=raw_cfg.get("max_n", DEFAULT_MAX_N),
+                            max_continuation=raw_cfg.get(
+                                "max_continuation", DEFAULT_MAX_CONTINUATION
+                            ),
+                            cache_dir=scan_dir,
+                        )
+                        tbl = RepoNgramTable.load(
+                            rid, vk, config=cfg, path=snap_path, clock=self._clock
+                        )
+                        seen_keys.add((vk, rid))
+                        tables.append(tbl)
+                    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                        continue
+
+        reports = [
+            tbl.analytics(top_k=top_k, include_recent=include_recent)
+            for tbl in tables
+        ]
+        return _aggregate_repo_reports(reports)
+
+    def reset_analytics(
+        self, *, repo_id: str = "", clear_entries: bool = False
+    ) -> int:
+        """Reset analytics on matching resident tables and return reset count."""
+        reset_count = 0
+        with self._lock:
+            for (_, rid), tbl in self._tables.items():
+                if repo_id and rid != repo_id:
+                    continue
+                tbl.reset_analytics(clear_entries=clear_entries)
+                if tbl.config.persist:
+                    tbl.save()
+                reset_count += 1
+        return reset_count
+
     def flush_all(self) -> None:
         with self._lock:
             for table in self._tables.values():
@@ -767,9 +1389,31 @@ class RepoNgramManager:
             self._tables.clear()
 
 
+@dataclass
+class UidRequestStats:
+    """Per-request speculative cycle attribution while a UID is active."""
+
+    repo_id: str
+    vocab_key: str
+    cycles: int = 0
+    repo_ngram_cycles: int = 0
+    repo_ngram_drafted: int = 0
+    repo_ngram_accepted: int = 0
+    repo_ngram_full_accepts: int = 0
+    context_copy_cycles: int = 0
+    context_copy_drafted: int = 0
+    context_copy_accepted: int = 0
+    mtp_head_cycles: int = 0
+    mtp_head_drafted: int = 0
+    mtp_head_accepted: int = 0
+    by_order: Dict[int, Dict[str, int]] = field(default_factory=dict)
+    recorded: bool = False
+
+
 _MANAGER = RepoNgramManager()
 _UID_LOCK = threading.RLock()
 _UID_TABLES: Dict[Tuple[int, Any], RepoNgramTable] = {}
+_UID_REQ_STATS: Dict[Tuple[int, Any], UidRequestStats] = {}
 
 
 def get_repo_ngram_manager() -> RepoNgramManager:
@@ -779,8 +1423,13 @@ def get_repo_ngram_manager() -> RepoNgramManager:
 def bind_uid(model: Any, uid: Any, table: RepoNgramTable) -> None:
     if model is None or uid is None or table is None:
         return
+    key = (id(model), uid)
     with _UID_LOCK:
-        _UID_TABLES[(id(model), uid)] = table
+        _UID_TABLES[key] = table
+        _UID_REQ_STATS[key] = UidRequestStats(
+            repo_id=table.repo_id,
+            vocab_key=table.vocab_key,
+        )
 
 
 def get_uid_table(model: Any, uid: Any) -> Optional[RepoNgramTable]:
@@ -790,11 +1439,123 @@ def get_uid_table(model: Any, uid: Any) -> Optional[RepoNgramTable]:
         return _UID_TABLES.get((id(model), uid))
 
 
+def record_uid_cycle(
+    model: Any,
+    uid: Any,
+    *,
+    source: str,
+    drafted: int,
+    accepted: int,
+    key_len: Optional[int] = None,
+    full_accept: bool = False,
+) -> None:
+    """Record one verify cycle on an active UID's request attribution."""
+    if model is None or uid is None:
+        return
+    drafted_i = max(0, int(drafted))
+    accepted_i = max(0, int(accepted))
+    with _UID_LOCK:
+        stats = _UID_REQ_STATS.get((id(model), uid))
+        if stats is None:
+            return
+        stats.cycles += 1
+        if source == "repo":
+            stats.repo_ngram_cycles += 1
+            stats.repo_ngram_drafted += drafted_i
+            stats.repo_ngram_accepted += accepted_i
+            if full_accept or (drafted_i > 0 and accepted_i >= drafted_i):
+                stats.repo_ngram_full_accepts += 1
+            if key_len is not None and key_len > 0:
+                ob = stats.by_order.setdefault(
+                    int(key_len),
+                    {
+                        "cycles": 0,
+                        "hits": 0,
+                        "drafted": 0,
+                        "accepted": 0,
+                    },
+                )
+                ob["cycles"] += 1
+                if accepted_i > 0:
+                    ob["hits"] += 1
+                ob["drafted"] += drafted_i
+                ob["accepted"] += accepted_i
+        elif source == "context":
+            stats.context_copy_cycles += 1
+            stats.context_copy_drafted += drafted_i
+            stats.context_copy_accepted += accepted_i
+        elif source == "mtp":
+            stats.mtp_head_cycles += 1
+            stats.mtp_head_drafted += drafted_i
+            stats.mtp_head_accepted += accepted_i
+
+
+def finalize_uid_request_stats(
+    model: Any,
+    uid: Any,
+    *,
+    completion_tokens: int = 0,
+    prompt_tokens: int = 0,
+    generation_duration: float = 0.0,
+) -> Optional[Dict[str, Any]]:
+    """Build per-request N-gram summary and record it once into the bound table."""
+    if model is None or uid is None:
+        return None
+    key = (id(model), uid)
+    table_to_record: Optional[RepoNgramTable] = None
+    with _UID_LOCK:
+        stats = _UID_REQ_STATS.get(key)
+        if stats is None:
+            return None
+        comp_i = max(0, int(completion_tokens))
+        prompt_i = max(0, int(prompt_tokens))
+        accept_rate = (
+            stats.repo_ngram_accepted / stats.repo_ngram_drafted
+            if stats.repo_ngram_drafted > 0
+            else 0.0
+        )
+        token_share = (
+            min(1.0, stats.repo_ngram_accepted / comp_i) if comp_i > 0 else 0.0
+        )
+        tok_per_cycle = comp_i / stats.cycles if stats.cycles > 0 and comp_i > 0 else 0.0
+        summary: Dict[str, Any] = {
+            "repo_id": stats.repo_id,
+            "vocab_key": stats.vocab_key,
+            "cycles": stats.cycles,
+            "completion_tokens": comp_i,
+            "prompt_tokens": prompt_i,
+            "generation_duration": round(max(0.0, float(generation_duration)), 4),
+            "tok_per_cycle": round(tok_per_cycle, 2),
+            "repo_ngram_cycles": stats.repo_ngram_cycles,
+            "repo_ngram_drafted": stats.repo_ngram_drafted,
+            "repo_ngram_accepted": stats.repo_ngram_accepted,
+            "repo_ngram_full_accepts": stats.repo_ngram_full_accepts,
+            "repo_ngram_accept_rate": round(accept_rate, 4),
+            "repo_ngram_token_share": round(token_share, 4),
+            "context_copy_cycles": stats.context_copy_cycles,
+            "context_copy_drafted": stats.context_copy_drafted,
+            "context_copy_accepted": stats.context_copy_accepted,
+            "mtp_head_cycles": stats.mtp_head_cycles,
+            "mtp_head_drafted": stats.mtp_head_drafted,
+            "mtp_head_accepted": stats.mtp_head_accepted,
+            "by_order": {n: dict(v) for n, v in sorted(stats.by_order.items())},
+        }
+        if not stats.recorded:
+            stats.recorded = True
+            table_to_record = _UID_TABLES.get(key)
+
+    if table_to_record is not None:
+        table_to_record.record_request_summary(summary)
+    return summary
+
+
 def release_uid(model: Any, uid: Any) -> Optional[RepoNgramTable]:
     if model is None or uid is None:
         return None
+    key = (id(model), uid)
     with _UID_LOCK:
-        return _UID_TABLES.pop((id(model), uid), None)
+        _UID_REQ_STATS.pop(key, None)
+        return _UID_TABLES.pop(key, None)
 
 
 def release_model(model: Any) -> None:
@@ -804,3 +1565,134 @@ def release_model(model: Any) -> None:
     with _UID_LOCK:
         for key in [k for k in _UID_TABLES if k[0] == model_key]:
             _UID_TABLES.pop(key, None)
+        for key in [k for k in _UID_REQ_STATS if k[0] == model_key]:
+            _UID_REQ_STATS.pop(key, None)
+
+
+def format_analytics_report(summary: Dict[str, Any]) -> str:
+    """Format a compact terminal-readable effectiveness report."""
+    totals = summary.get("totals") or {}
+    repos = summary.get("repos") or []
+    comp = totals.get("comparison") or {}
+    lines = [
+        "=== Repo N-Gram Effectiveness Analytics ===",
+        (
+            f"Repos: {totals.get('repo_count', 0)} | "
+            f"Entries: {totals.get('total_entries', 0)} "
+            f"({totals.get('unique_keys', 0)} keys) | "
+            f"Requests: {totals.get('requests_served', 0)}"
+        ),
+        (
+            f"Lookups: {totals.get('lookup_matches', 0)}/{totals.get('total_lookups', 0)} "
+            f"({totals.get('lookup_hit_rate', 0.0) * 100:.1f}%) | "
+            f"Verify hits: {totals.get('total_hits', 0)}/{totals.get('verify_cycles', 0)} "
+            f"({totals.get('verify_hit_rate', 0.0) * 100:.1f}%, "
+            f"full={totals.get('full_accepts', 0)})"
+        ),
+        (
+            f"Tokens: {totals.get('total_accepted_tokens', 0)}/"
+            f"{totals.get('total_proposed_tokens', 0)} accepted "
+            f"({totals.get('token_accept_rate', 0.0) * 100:.1f}%) | "
+            f"Saved steps: {totals.get('saved_decode_steps', 0)} | "
+            f"Avg accept len: {totals.get('avg_accepted_length', 0.0):.2f} | "
+            f"Share: {totals.get('repo_ngram_token_share', 0.0) * 100:.1f}%"
+        ),
+        (
+            f"Draft source comparison (accepted tokens): "
+            f"repo_ngram={comp.get('repo_ngram_accepted', 0)} | "
+            f"context_copy={comp.get('context_copy_accepted', 0)} | "
+            f"mtp_head={comp.get('mtp_head_accepted', 0)}"
+        ),
+        (
+            f"TTL health: boosted={totals.get('boosted_entries', 0)}/"
+            f"{totals.get('live_entries', 0)} "
+            f"({totals.get('boosted_share', 0.0) * 100:.1f}%), "
+            f"extensions={totals.get('ttl_extensions', 0)}, "
+            f"miss_pruned={totals.get('miss_pruned', 0)}, "
+            f"expired={totals.get('expired_pruned', 0)}, "
+            f"evictions={totals.get('evictions', 0)}"
+        ),
+    ]
+
+    by_order = totals.get("by_order") or {}
+    if by_order:
+        lines.append("")
+        lines.append("Order  Entries  Proposals  Hits  Full  Miss  AccTok/PropTok    Rate   AvgLen")
+        for n_key in sorted(by_order, key=lambda x: int(x)):
+            oc = by_order[n_key]
+            lines.append(
+                f"{int(n_key):>5}  {oc.get('entries', 0):>7}  "
+                f"{oc.get('proposals', 0):>9}  {oc.get('hits', 0):>4}  "
+                f"{oc.get('full_accepts', 0):>4}  {oc.get('misses', 0):>4}  "
+                f"{oc.get('accepted_tokens', 0):>6}/{oc.get('proposed_tokens', 0):<8}  "
+                f"{oc.get('accept_rate', 0.0) * 100:>5.1f}%  "
+                f"{oc.get('avg_accepted_length', 0.0):>6.2f}"
+            )
+
+    for rep in repos:
+        ttl_h = rep.get("ttl_health") or {}
+        lines.append("")
+        lines.append(
+            f"Repo '{rep.get('repo_id')}' [{rep.get('vocab_key')}]: "
+            f"entries={rep.get('total_entries', 0)}, "
+            f"saved={rep.get('saved_decode_steps', 0)}, "
+            f"accept={rep.get('token_accept_rate', 0.0) * 100:.1f}%, "
+            f"boosted={ttl_h.get('boosted_entries', 0)}/{ttl_h.get('live_entries', 0)}, "
+            f"avg_ttl={ttl_h.get('avg_ttl_s', 0.0):.0f}s"
+        )
+        for idx, entry in enumerate(rep.get("top_entries") or [], 1):
+            lines.append(
+                f"  #{idx} n={entry['key_len']} cont={entry['cont_len']} "
+                f"hits={entry['hits']} acc={entry['accepted_tokens']}/{entry['proposed_tokens']} "
+                f"({entry['accept_rate'] * 100:.0f}%) ttl={entry['ttl_s']:.0f}s "
+                f"key={entry['key_tokens']}"
+            )
+    return "\n".join(lines)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="omlx.patches.mlx_lm_mtp.repo_ngram",
+        description="Inspect dynamic per-repo N-gram effectiveness analytics.",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=DEFAULT_CACHE_DIR,
+        help="Directory containing repo N-gram JSON snapshots.",
+    )
+    parser.add_argument(
+        "--repo",
+        default="",
+        help="Filter report to a single repo_id.",
+    )
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=10,
+        help="Number of top entries to include per repo.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Output machine-readable JSON instead of a text summary.",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    mgr = RepoNgramManager()
+    summary = mgr.analytics_summary(
+        repo_id=args.repo,
+        top_k=max(0, args.top),
+        include_recent=True,
+        include_disk=True,
+        cache_dir=args.cache_dir,
+    )
+    if args.as_json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(format_analytics_report(summary))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

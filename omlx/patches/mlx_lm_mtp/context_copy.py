@@ -90,6 +90,12 @@ class ContextCopy:
     def last_source(self) -> Optional[str]:
         return self._last_source
 
+    @property
+    def last_repo_key_len(self) -> Optional[int]:
+        if self._last_source == "repo" and self._last_repo_match is not None:
+            return len(self._last_repo_match[0])
+        return None
+
     def _rebuild(self, history: Sequence[int]) -> None:
         self._ids = list(history)
         self._recent = {}

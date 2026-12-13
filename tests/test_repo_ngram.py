@@ -421,7 +421,10 @@ def test_api_models_server_headers_and_scheduler_lifecycle(monkeypatch, tmp_path
     try:
         tok = _FakeTokenizer()
         model = SimpleNamespace()
-        sched = SimpleNamespace(model=model, tokenizer=tok, config=SimpleNamespace())
+        sched = Scheduler.__new__(Scheduler)
+        sched.model = model
+        sched.tokenizer = tok
+        sched.config = SimpleNamespace()
         params = SamplingParams(
             ngram_repo_id="skytale",
             ngram_min_n=3,

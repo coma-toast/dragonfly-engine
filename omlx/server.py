@@ -4974,6 +4974,7 @@ async def create_completion(
             # after earlier generations, so their first_token_at would count
             # prior generation time as prefill.
             first_token_at = None
+            last_repo_ngram_stats = None
             for i, prompt in enumerate(prompts):
                 output = await engine.generate(
                     prompt=prompt,
@@ -4993,6 +4994,8 @@ async def create_completion(
                 )
                 if i == 0:
                     first_token_at = getattr(output, "first_token_at", None)
+                if getattr(output, "repo_ngram_stats", None) is not None:
+                    last_repo_ngram_stats = output.repo_ngram_stats
 
                 choices.append(
                     CompletionChoice(
@@ -5041,6 +5044,7 @@ async def create_completion(
                     prompt_tokens_details=PromptTokensDetails(
                         cached_tokens=total_cached_tokens,
                     ),
+                    repo_ngram_stats=last_repo_ngram_stats,
                     model_load_duration=(
                         round(model_load_duration, 2)
                         if model_load_duration > 1.0
@@ -5761,6 +5765,7 @@ async def create_chat_completion(
                     completion_tokens_details=CompletionTokensDetails(
                         reasoning_tokens=reasoning_token_count,
                     ),
+                    repo_ngram_stats=getattr(output, "repo_ngram_stats", None),
                     model_load_duration=(
                         round(model_load_duration, 2)
                         if model_load_duration > 1.0
@@ -6608,6 +6613,7 @@ async def stream_completion(
                     prompt_tokens_details=PromptTokensDetails(
                         cached_tokens=last_output.cached_tokens,
                     ),
+                    repo_ngram_stats=getattr(last_output, "repo_ngram_stats", None),
                     model_load_duration=(
                         round(model_load_duration, 2)
                         if model_load_duration > 1.0
@@ -7653,6 +7659,7 @@ async def stream_chat_completion(
                     completion_tokens_details=CompletionTokensDetails(
                         reasoning_tokens=reasoning_token_count,
                     ),
+                    repo_ngram_stats=getattr(last_output, "repo_ngram_stats", None),
                     model_load_duration=(
                         round(model_load_duration, 2)
                         if model_load_duration > 1.0

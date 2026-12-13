@@ -536,6 +536,8 @@ class Usage(BaseUsage):
     generation_duration: Optional[float] = None
     prompt_tokens_per_second: Optional[float] = None
     generation_tokens_per_second: Optional[float] = None
+    # Dynamic repo N-gram effectiveness stats (omitted unless ngram_repo_id was active)
+    repo_ngram_stats: Optional[Dict[str, Any]] = None
 
 
 class ChatCompletionResponse(BaseModel):

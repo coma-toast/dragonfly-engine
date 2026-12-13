@@ -6363,9 +6363,37 @@ class Scheduler:
                         table.ingest(ids, weight=2)
         _repo_ngram.bind_uid(self.model, uid, table)
 
+    def _finalize_repo_ngram_request_stats(
+        self, uid: int, request: "Request | None" = None
+    ) -> Optional[dict[str, Any]]:
+        if uid is None:
+            return None
+        completion_tokens = 0
+        prompt_tokens = 0
+        gen_duration = 0.0
+        if request is not None:
+            out_ids = getattr(request, "output_token_ids", None)
+            completion_tokens = (
+                len(out_ids)
+                if out_ids is not None
+                else int(getattr(request, "num_output_tokens", 0) or 0)
+            )
+            prompt_tokens = int(getattr(request, "num_prompt_tokens", 0) or 0)
+            started_at = getattr(request, "generation_started_at", None)
+            if started_at is not None:
+                gen_duration = max(0.0, time.monotonic() - float(started_at))
+        return _repo_ngram.finalize_uid_request_stats(
+            self.model,
+            uid,
+            completion_tokens=completion_tokens,
+            prompt_tokens=prompt_tokens,
+            generation_duration=gen_duration,
+        )
+
     def _release_repo_ngram_uid(
         self, uid: int, request: "Request | None" = None
     ) -> None:
+        self._finalize_repo_ngram_request_stats(uid, request)
         table = _repo_ngram.release_uid(self.model, uid)
         if table is None:
             return
@@ -15273,6 +15301,9 @@ class Scheduler:
 
                 output.finished = True
                 output.finish_reason = response.finish_reason
+                output.repo_ngram_stats = self._finalize_repo_ngram_request_stats(
+                    response.uid, request
+                )
                 finished_ids.add(request_id)
 
                 if parser_session is not None:
