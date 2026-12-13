@@ -24,7 +24,7 @@ whose details change every few lines).
 
 from __future__ import annotations
 
-from typing import Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
@@ -62,11 +62,18 @@ class ContextCopy:
     """
 
     def __init__(
-        self, wide_window: bool = False, *, wide_after_one_window: bool = False
+        self,
+        wide_window: bool = False,
+        *,
+        wide_after_one_window: bool = False,
+        repo_table: Optional[Any] = None,
     ) -> None:
         """``wide_window``: the target verifies 16-row windows (MAX_COPY + 1)."""
         self._wide_window = wide_window
         self._wide_match = MAX_COPY + 1 if wide_after_one_window else _MAX_MATCH
+        self._repo_table = repo_table
+        self._last_source: Optional[str] = None
+        self._last_repo_match: Optional[tuple] = None
         self._ids: List[int] = []
         self._sorted_keys = np.zeros(0, dtype=np.int64)
         self._sorted_ends = np.zeros(0, dtype=np.int64)
@@ -78,6 +85,10 @@ class ContextCopy:
     @property
     def wide_window(self) -> bool:
         return self._wide_window
+
+    @property
+    def last_source(self) -> Optional[str]:
+        return self._last_source
 
     def _rebuild(self, history: Sequence[int]) -> None:
         self._ids = list(history)
@@ -102,7 +113,8 @@ class ContextCopy:
         ``history`` (about 3 ms per 44K prompt tokens on M5 Ultra).
         """
         ids = self._ids
-        rebuilt = len(ids) != len(history) or (ids and ids[-1] != history[-1])
+        prev_len = len(ids)
+        rebuilt = prev_len != len(history) or (ids and ids[-1] != history[-1])
         if rebuilt:
             self._rebuild(history)
             ids = self._ids
@@ -117,55 +129,93 @@ class ContextCopy:
                     recent[key] = [end]
                 else:
                     bucket.append(end)
+        if self._repo_table is not None:
+            if rebuilt:
+                self._repo_table.ingest(ids)
+            elif committed:
+                self._repo_table.ingest_stream_append(ids, prev_len)
         return bool(rebuilt)
 
     def propose(self, limit: int, wide_limit: int | None = None) -> List[int]:
         """Tokens that followed the longest earlier match of the tail.
 
+        Checks intra-request suffix history first, then falls back to the
+        dynamic per-repo N-gram table when attached.
+
         ``wide_limit`` (default ``limit``) caps a verbatim wide copy, so a
         block drafter's caller can let one run past its block.
         """
+        self._last_source = None
+        self._last_repo_match = None
         if self._quiet:
             self._quiet -= 1
             return []
         ids = self._ids
         n = len(ids)
-        if limit < _MIN_COPY or n <= _ENTER_MATCH:
+        if limit < _MIN_COPY:
             return []
-        key = _key(ids[-3], ids[-2], ids[-1])
-        # Newest first; the tail's own entry is skipped below.
-        candidates = list(reversed(self._recent.get(key, ())[-_CANDIDATES:]))
-        if len(candidates) < _CANDIDATES:
-            lo = int(np.searchsorted(self._sorted_keys, key, "left"))
-            hi = int(np.searchsorted(self._sorted_keys, key, "right"))
-            lo = max(lo, hi - (_CANDIDATES - len(candidates)))
-            candidates.extend(reversed(self._sorted_ends[lo:hi].tolist()))
-        best_end, best_len = -1, 0
-        tail = n - 1
-        for end in candidates[:_CANDIDATES]:
-            if end >= tail:
-                continue
-            length = 3
-            cap = min(_MAX_MATCH, end + 1)
-            while length < cap and ids[end - length] == ids[tail - length]:
-                length += 1
-            if length > best_len:
-                best_end, best_len = end, length
-                if length == _MAX_MATCH:
-                    break
-        if best_len < _ENTER_MATCH:
-            return []
-        verbatim = self._wide_window and self._wide and best_len >= self._wide_match
-        if verbatim:
-            take = min(limit if wide_limit is None else wide_limit, MAX_COPY)
-        else:
-            take = min(limit, _NARROW_COPY)
-        copied = ids[best_end + 1 : best_end + 1 + take]
-        return copied if len(copied) >= _MIN_COPY else []
+
+        if n > _ENTER_MATCH:
+            key = _key(ids[-3], ids[-2], ids[-1])
+            # Newest first; the tail's own entry is skipped below.
+            candidates = list(reversed(self._recent.get(key, ())[-_CANDIDATES:]))
+            if len(candidates) < _CANDIDATES:
+                lo = int(np.searchsorted(self._sorted_keys, key, "left"))
+                hi = int(np.searchsorted(self._sorted_keys, key, "right"))
+                lo = max(lo, hi - (_CANDIDATES - len(candidates)))
+                candidates.extend(reversed(self._sorted_ends[lo:hi].tolist()))
+            best_end, best_len = -1, 0
+            tail = n - 1
+            for end in candidates[:_CANDIDATES]:
+                if end >= tail:
+                    continue
+                length = 3
+                cap = min(_MAX_MATCH, end + 1)
+                while length < cap and ids[end - length] == ids[tail - length]:
+                    length += 1
+                if length > best_len:
+                    best_end, best_len = end, length
+                    if length == _MAX_MATCH:
+                        break
+            if best_len >= _ENTER_MATCH:
+                verbatim = (
+                    self._wide_window and self._wide and best_len >= self._wide_match
+                )
+                if verbatim:
+                    take = min(limit if wide_limit is None else wide_limit, MAX_COPY)
+                else:
+                    take = min(limit, _NARROW_COPY)
+                copied = ids[best_end + 1 : best_end + 1 + take]
+                if len(copied) >= _MIN_COPY:
+                    self._last_source = "context"
+                    return copied
+
+        if self._repo_table is not None:
+            drafts, match = self._repo_table.propose(
+                ids,
+                limit,
+                wide_window=self._wide_window,
+                wide_limit=wide_limit,
+            )
+            if len(drafts) >= _MIN_COPY and match is not None:
+                self._last_source = "repo"
+                self._last_repo_match = match
+                return drafts
+        return []
 
     def observe(self, accepted: int, drafted: int) -> None:
         """Allow a wide copy after one accepted whole; pause copies after
         several rounds whose first token missed."""
+        if (
+            self._last_source == "repo"
+            and self._last_repo_match is not None
+            and self._repo_table is not None
+        ):
+            key, cont = self._last_repo_match
+            self._repo_table.observe_hit(key, cont, accepted=accepted, drafted=drafted)
+        self._last_source = None
+        self._last_repo_match = None
+
         self._wide = accepted == drafted
         if accepted:
             self._misses = 0

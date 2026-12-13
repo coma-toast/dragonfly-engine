@@ -332,6 +332,20 @@ def _check_ngram_window(size: int | None, window: int | None) -> None:
         raise ValueError("ngram_window must be 0 or at least no_repeat_ngram_size")
 
 
+def _check_repo_ngram_params(
+    min_n: int | None,
+    max_n: int | None,
+    base_ttl_s: float | None,
+    max_ttl_s: float | None,
+) -> None:
+    eff_min = 3 if min_n is None else min_n
+    eff_max = 8 if max_n is None else max_n
+    if eff_max < eff_min:
+        raise ValueError("ngram_max_n must be >= ngram_min_n")
+    if base_ttl_s is not None and max_ttl_s is not None and max_ttl_s < base_ttl_s:
+        raise ValueError("ngram_max_ttl_s must be >= ngram_base_ttl_s")
+
+
 class ChatCompletionRequest(BaseModel):
     """Request for chat completion."""
 
@@ -344,6 +358,14 @@ class ChatCompletionRequest(BaseModel):
     repetition_context_size: Optional[int] = Field(default=None, gt=0)
     no_repeat_ngram_size: int | None = Field(default=None, ge=0)
     ngram_window: int | None = Field(default=None, ge=0)
+    ngram_repo_id: Optional[str] = Field(default=None, max_length=256)
+    ngram_min_n: Optional[int] = Field(default=None, ge=2, le=16)
+    ngram_max_n: Optional[int] = Field(default=None, ge=2, le=16)
+    ngram_max_continuation: Optional[int] = Field(default=None, ge=2, le=32)
+    ngram_base_ttl_s: Optional[float] = Field(default=None, gt=0)
+    ngram_max_ttl_s: Optional[float] = Field(default=None, gt=0)
+    ngram_persist: Optional[bool] = None
+    ast_draft_texts: Optional[List[str]] = None
     # Not in OpenAI's API; vLLM and llama.cpp's server take the same field.
     # The model's own stop tokens don't end generation: only max_tokens and the
     # request's stop strings do.
@@ -410,6 +432,12 @@ class ChatCompletionRequest(BaseModel):
     @model_validator(mode="after")
     def check_ngram_window(self) -> "ChatCompletionRequest":
         _check_ngram_window(self.no_repeat_ngram_size, self.ngram_window)
+        _check_repo_ngram_params(
+            self.ngram_min_n,
+            self.ngram_max_n,
+            self.ngram_base_ttl_s,
+            self.ngram_max_ttl_s,
+        )
         return self
 
     @model_validator(mode="after")
@@ -539,6 +567,14 @@ class CompletionRequest(BaseModel):
     repetition_context_size: Optional[int] = Field(default=None, gt=0)
     no_repeat_ngram_size: int | None = Field(default=None, ge=0)
     ngram_window: int | None = Field(default=None, ge=0)
+    ngram_repo_id: Optional[str] = Field(default=None, max_length=256)
+    ngram_min_n: Optional[int] = Field(default=None, ge=2, le=16)
+    ngram_max_n: Optional[int] = Field(default=None, ge=2, le=16)
+    ngram_max_continuation: Optional[int] = Field(default=None, ge=2, le=32)
+    ngram_base_ttl_s: Optional[float] = Field(default=None, gt=0)
+    ngram_max_ttl_s: Optional[float] = Field(default=None, gt=0)
+    ngram_persist: Optional[bool] = None
+    ast_draft_texts: Optional[List[str]] = None
     # Not in OpenAI's API; vLLM and llama.cpp's server take the same field.
     # The model's own stop tokens don't end generation: only max_tokens and the
     # request's stop strings do.
@@ -578,6 +614,12 @@ class CompletionRequest(BaseModel):
     @model_validator(mode="after")
     def check_ngram_window(self) -> "CompletionRequest":
         _check_ngram_window(self.no_repeat_ngram_size, self.ngram_window)
+        _check_repo_ngram_params(
+            self.ngram_min_n,
+            self.ngram_max_n,
+            self.ngram_base_ttl_s,
+            self.ngram_max_ttl_s,
+        )
         return self
 
 

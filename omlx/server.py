@@ -56,7 +56,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import anyio
 from fastapi import Depends, FastAPI, HTTPException, Response
@@ -2161,6 +2161,50 @@ def _no_repeat_ngram_kwargs(request) -> dict[str, int]:
         return {}
     window = getattr(request, "ngram_window", None) or 0
     return {"no_repeat_ngram_size": size, "ngram_window": window}
+
+
+def _header_ci(headers: Any, *names: str) -> str | None:
+    if headers is None:
+        return None
+    for name in names:
+        val = headers.get(name)
+        if val is not None:
+            return val
+    if isinstance(headers, dict):
+        lower_map = {str(k).lower(): v for k, v in headers.items()}
+        for name in names:
+            val = lower_map.get(name.lower())
+            if val is not None:
+                return val
+    return None
+
+
+def _repo_ngram_kwargs(request, http_request=None) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {}
+    repo_id = getattr(request, "ngram_repo_id", None)
+    if not repo_id and http_request is not None:
+        repo_id = _header_ci(
+            getattr(http_request, "headers", None),
+            "x-omlx-repo-id",
+            "x-ast-repo-id",
+        )
+    if isinstance(repo_id, str):
+        repo_id = repo_id.strip()
+        if repo_id:
+            kwargs["ngram_repo_id"] = repo_id[:256]
+    for field_name in (
+        "ngram_min_n",
+        "ngram_max_n",
+        "ngram_max_continuation",
+        "ngram_base_ttl_s",
+        "ngram_max_ttl_s",
+        "ngram_persist",
+        "ast_draft_texts",
+    ):
+        val = getattr(request, field_name, None)
+        if val is not None:
+            kwargs[field_name] = val
+    return kwargs
 
 
 _MAX_LOGIT_BIAS_ENTRIES = 300
@@ -4848,6 +4892,7 @@ async def create_completion(
                                 cache_kwargs=_cache_kwargs(http_request),
                                 compiled_grammar=compiled_grammar,
                                 logit_bias=logit_bias_kwargs.get("logit_bias"),
+                                http_request=http_request,
                             ),
                             http_request=http_request,
                             keepalive_chunk=keepalive,
@@ -4915,6 +4960,7 @@ async def create_completion(
             if repetition_context_size is not None:
                 gen_kwargs["repetition_context_size"] = repetition_context_size
             gen_kwargs.update(_no_repeat_ngram_kwargs(request))
+            gen_kwargs.update(_repo_ngram_kwargs(request, http_request))
             gen_kwargs.update(_ignore_eos_kwargs(request))
             if compiled_grammar is not None:
                 gen_kwargs["compiled_grammar"] = compiled_grammar
@@ -5432,6 +5478,7 @@ async def create_chat_completion(
         if repetition_context_size is not None:
             chat_kwargs["repetition_context_size"] = repetition_context_size
         chat_kwargs.update(_no_repeat_ngram_kwargs(request))
+        chat_kwargs.update(_repo_ngram_kwargs(request, http_request))
         chat_kwargs.update(_ignore_eos_kwargs(request))
         chat_kwargs.update(logit_bias_kwargs)
         chat_kwargs.update(_cache_kwargs(http_request))
@@ -6371,6 +6418,7 @@ async def stream_completion(
     cache_kwargs: dict[str, bool] | None = None,
     compiled_grammar=None,
     logit_bias: dict[int, float] | None = None,
+    http_request: Any = None,
 ) -> AsyncIterator[str]:
     """Stream completion response."""
     response_id = response_id or f"cmpl-{uuid.uuid4().hex[:8]}"
@@ -6426,6 +6474,7 @@ async def stream_completion(
     if repetition_context_size is not None:
         gen_kwargs["repetition_context_size"] = repetition_context_size
     gen_kwargs.update(_no_repeat_ngram_kwargs(request))
+    gen_kwargs.update(_repo_ngram_kwargs(request, http_request))
     gen_kwargs.update(_ignore_eos_kwargs(request))
     if compiled_grammar is not None:
         gen_kwargs["compiled_grammar"] = compiled_grammar

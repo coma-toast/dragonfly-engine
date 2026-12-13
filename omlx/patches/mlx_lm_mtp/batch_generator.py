@@ -34,6 +34,7 @@ from .. import live_rows
 from . import cache_rollback as _rollback_mod
 from . import context_copy as _context_copy
 from . import prompt_priming as _prompt_priming
+from . import repo_ngram as _repo_ngram
 
 logger = logging.getLogger(__name__)
 
@@ -820,6 +821,9 @@ class _MtpStats:
     copy_cycles: int = 0
     copy_drafted: int = 0
     copy_accepted: int = 0
+    repo_ngram_cycles: int = 0
+    repo_ngram_drafted: int = 0
+    repo_ngram_accepted: int = 0
     # Component-level timings. Help diagnose where MTP overhead comes from
     # when accept rate is healthy but wall-clock throughput isn't.
     backbone_ms: float = 0.0  # cumulative time inside the 2-token verify forward
@@ -4336,6 +4340,11 @@ def _log_mtp_stats(uid: Any, stats: "_MtpStats", finish_reason: str) -> None:
             f" copy={stats.copy_accepted}/{stats.copy_drafted}"
             f" in {stats.copy_cycles}"
         )
+    if stats.repo_ngram_cycles:
+        depth_str += (
+            f" repo_ngram={stats.repo_ngram_accepted}/{stats.repo_ngram_drafted}"
+            f" in {stats.repo_ngram_cycles}"
+        )
     tpc = total_emits / stats.cycles if stats.cycles else 0.0
     logger.info(
         "MTP[%s] finish=%s tokens=%d cycles=%d tok/cycle=%.2f accept=%d/%d (%s)%s "
@@ -4907,6 +4916,8 @@ def _context_copy_drafts(
         # (GLM-5.3's indexer pool rolls back at most 8 rows, Inkling 2 verifies
         # 16); without one only row-exact targets cover 16-row windows.
         cap = _max_verify_rows(gen_batch.model)
+        uids = getattr(gen_batch, "uids", None)
+        repo_table = _repo_ngram.get_uid_table(gen_batch.model, uids[0]) if uids else None
         state.context_copy = _context_copy.ContextCopy(
             wide_window=(
                 cap > _context_copy.MAX_COPY
@@ -4916,6 +4927,7 @@ def _context_copy_drafts(
             wide_after_one_window=getattr(
                 _drafter_for(gen_batch.model), "wide_after_one_window", False
             ),
+            repo_table=repo_table,
         )
     copier = state.context_copy
     state.copy_untimed = copier.extend(gen_batch.tokens[0], committed_ids)
@@ -5347,6 +5359,10 @@ def _run_verify_cycle_chain(
         state.stats.copy_cycles += 1
         state.stats.copy_drafted += k
         state.stats.copy_accepted += m
+        if getattr(state.context_copy, "last_source", None) == "repo":
+            state.stats.repo_ngram_cycles += 1
+            state.stats.repo_ngram_drafted += k
+            state.stats.repo_ngram_accepted += m
         state.context_copy.observe(m, k)
     else:
         # A batch policy can lower state.depth below the drafts a row holds.

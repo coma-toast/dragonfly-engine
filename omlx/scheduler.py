@@ -78,6 +78,7 @@ from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
 )
 from .patches.mlx_lm_mtp import prompt_priming as _mtp_priming
+from .patches.mlx_lm_mtp import repo_ngram as _repo_ngram
 from .patches.mlx_lm_mtp.batch_generator import _drafter_for as _block_drafter_for
 from .patches.mlx_lm_mtp.batch_generator import interrupt_batch_timing
 from .patches.vlm_batch_kv_capacity import (
@@ -3506,6 +3507,7 @@ class Scheduler:
                             e,
                         )
                     # Cleanup uid maps now that the slot is reclaimable.
+                    self._release_repo_ngram_uid(uid, self.requests.get(request_id))
                     _unregister_uid_row(self.model, uid)
                     del self.uid_to_request_id[uid]
                 if uid is not None and self.request_id_to_uid.get(request_id) == uid:
@@ -6316,6 +6318,63 @@ class Scheduler:
         if drafter is not None:
             drafter.bind_uid(request_id, uid)
 
+    def _bind_repo_ngram_uid(self, request: "Request", uid: int) -> None:
+        params = getattr(request, "sampling_params", None)
+        repo_id = getattr(params, "ngram_repo_id", None) if params is not None else None
+        if not repo_id:
+            return
+        cfg = _repo_ngram.RepoNgramConfig(
+            min_n=getattr(params, "ngram_min_n", _repo_ngram.DEFAULT_MIN_N),
+            max_n=getattr(params, "ngram_max_n", _repo_ngram.DEFAULT_MAX_N),
+            max_continuation=getattr(
+                params, "ngram_max_continuation", _repo_ngram.DEFAULT_MAX_CONTINUATION
+            ),
+            base_ttl_s=getattr(params, "ngram_base_ttl_s", 1800.0),
+            max_ttl_s=getattr(params, "ngram_max_ttl_s", 86400.0),
+            persist=bool(getattr(params, "ngram_persist", True)),
+        )
+        model_ref = getattr(self.tokenizer, "name_or_path", None) or getattr(
+            self.config, "model_path", None
+        )
+        vocab_key = _repo_ngram.compute_vocab_key(self.tokenizer, model_ref)
+        table = _repo_ngram.get_repo_ngram_manager().get_or_create(
+            repo_id, vocab_key, config=cfg
+        )
+        prompt_ids = getattr(request, "prompt_token_ids", None)
+        if prompt_ids:
+            table.ingest(prompt_ids)
+        ast_texts = getattr(params, "ast_draft_texts", None)
+        if ast_texts and getattr(self, "tokenizer", None) is not None:
+            encode = getattr(self.tokenizer, "encode", None)
+            if callable(encode):
+                for snippet in ast_texts:
+                    if not isinstance(snippet, str) or not snippet:
+                        continue
+                    try:
+                        ids = encode(snippet, add_special_tokens=False)
+                    except TypeError:
+                        try:
+                            ids = encode(snippet)
+                        except Exception:
+                            ids = None
+                    except Exception:
+                        ids = None
+                    if ids:
+                        table.ingest(ids, weight=2)
+        _repo_ngram.bind_uid(self.model, uid, table)
+
+    def _release_repo_ngram_uid(
+        self, uid: int, request: "Request | None" = None
+    ) -> None:
+        table = _repo_ngram.release_uid(self.model, uid)
+        if table is None:
+            return
+        if request is not None:
+            output_ids = getattr(request, "output_token_ids", None)
+            if output_ids:
+                table.ingest(output_ids)
+        table.maybe_save()
+
     def _clear_request_admission_bookkeeping(self, request_id: str) -> None:
         _mtp_priming.release_request(getattr(self, "model", None), request_id)
         drafter = _block_drafter_for(getattr(self, "model", None))
@@ -8151,6 +8210,7 @@ class Scheduler:
                 _register_uid_rows(self.model, uids, [state.sampler], [per_row_lps])
                 _mtp_priming.bind_uid(self.model, request.request_id, uid)
                 self._dflash_bind_uid(request.request_id, uid)
+                self._bind_repo_ngram_uid(request, uid)
                 if hasattr(self.model, "register_rope_delta"):
                     self.model.register_rope_delta(uid, request.rope_deltas)
                 _mark_text_positions(self.model, request, uid)
@@ -8165,6 +8225,7 @@ class Scheduler:
                 if drafter is not None:
                     drafter.release(uids)
                 for inserted_uid in uids:
+                    self._release_repo_ngram_uid(inserted_uid)
                     self._remove_uid_from_active_batch(inserted_uid)
                     _unregister_uid_row(self.model, inserted_uid)
                     self.uid_to_request_id.pop(inserted_uid, None)
@@ -13249,6 +13310,7 @@ class Scheduler:
                     close = getattr(mtp_state.generator, "close", None)
                     if callable(close):
                         close()
+            self._release_repo_ngram_uid(uid, request)
             _unregister_uid_row(self.model, uid)
             del self.uid_to_request_id[uid]
             del self.request_id_to_uid[request.request_id]
@@ -13589,6 +13651,7 @@ class Scheduler:
             self._release_paged_cache_for_request(rid)
         # Reset batch generator only (cache is not corrupted). Every row dies
         # with it; survivors re-register at re-insert.
+        _repo_ngram.release_model(self.model)
         _unregister_uid_rows_for_model(self.model)
         self.batch_generator = None
         self._current_sampler_params = None
@@ -14945,6 +15008,7 @@ class Scheduler:
                 uid = uids[0]
                 _mtp_priming.bind_uid(self.model, request.request_id, uid)
                 self._dflash_bind_uid(request.request_id, uid)
+                self._bind_repo_ngram_uid(request, uid)
                 self.request_id_to_uid[request.request_id] = uid
                 self.uid_to_request_id[uid] = request.request_id
                 now = time.monotonic()
@@ -15843,6 +15907,7 @@ class Scheduler:
                     self._remove_uid_from_active_batch(uid)
                     if hasattr(self.model, "unregister_rope_delta"):
                         self.model.unregister_rope_delta(uid)
+                    self._release_repo_ngram_uid(uid, request)
                     _unregister_uid_row(self.model, uid)
                     if uid in self.uid_to_request_id:
                         del self.uid_to_request_id[uid]
@@ -15983,6 +16048,7 @@ class Scheduler:
         self._last_prefix_cache_lookup = None
 
         # Clear UID mappings
+        _repo_ngram.release_model(self.model)
         _unregister_uid_rows_for_model(self.model)
         self.request_id_to_uid.clear()
         self.uid_to_request_id.clear()
@@ -16013,6 +16079,7 @@ class Scheduler:
         if hasattr(self.model, "clear_pending_embeddings"):
             self.model.clear_pending_embeddings()
 
+        _repo_ngram.release_model(self.model)
         _unregister_uid_rows_for_model(self.model)
         self.request_id_to_uid.clear()
         self.uid_to_request_id.clear()
@@ -16598,6 +16665,7 @@ class Scheduler:
             self.uid_to_request_id.pop(uid, None)
             if hasattr(self.model, "unregister_rope_delta"):
                 self.model.unregister_rope_delta(uid)
+            self._release_repo_ngram_uid(uid, request)
             _unregister_uid_row(self.model, uid)
         self.running.pop(request_id, None)
         # Keep the blocks findable for the resume lookup, as an abort does, but
@@ -17100,6 +17168,7 @@ class Scheduler:
         self.running.clear()
         self.requests.clear()
         self.finished_req_ids.clear()
+        _repo_ngram.release_model(self.model)
         _unregister_uid_rows_for_model(self.model)
         self.request_id_to_uid.clear()
         self.uid_to_request_id.clear()
@@ -17315,6 +17384,7 @@ class Scheduler:
             self.paged_ssd_cache_manager = None
         # Release whatever the per-path unregisters did not reach, so nothing
         # survives this engine in the module-level row registry.
+        _repo_ngram.release_model(self.model)
         _unregister_uid_rows_for_model(self.model)
         logger.info("Scheduler shutdown completed")
 

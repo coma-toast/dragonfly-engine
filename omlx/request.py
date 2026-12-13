@@ -129,6 +129,15 @@ class SamplingParams:
     # only at the last ngram_window tokens when that is set (0 = all tokens).
     no_repeat_ngram_size: int = 0
     ngram_window: int = 0
+    # Dynamic per-repo multi-order N-gram speculative drafting (opt-in via ngram_repo_id)
+    ngram_repo_id: Optional[str] = None
+    ngram_min_n: int = 3
+    ngram_max_n: int = 8
+    ngram_max_continuation: int = 15
+    ngram_base_ttl_s: float = 1800.0
+    ngram_max_ttl_s: float = 86400.0
+    ngram_persist: bool = True
+    ast_draft_texts: Optional[List[str]] = None
     presence_penalty: float = 0.0
     frequency_penalty: float = 0.0
     stop: Optional[List[str]] = None
