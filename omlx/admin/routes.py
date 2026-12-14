@@ -7671,6 +7671,38 @@ async def get_server_stats(
     }
 
 
+def _collect_loaded_vocabs() -> dict[str, str]:
+    """Return a map of loaded model_id -> RepoNgramTable vocab_key."""
+    from ..patches.mlx_lm_mtp.repo_ngram import compute_vocab_key
+
+    engine_pool = _get_engine_pool()
+    if engine_pool is None:
+        return {}
+    entries = getattr(engine_pool, "_entries", None)
+    if not isinstance(entries, dict):
+        return {}
+    vocabs: dict[str, str] = {}
+    for model_id, entry in entries.items():
+        engine = getattr(entry, "engine", None)
+        tokenizer = getattr(engine, "tokenizer", None) if engine is not None else None
+        if tokenizer is None:
+            continue
+        model_ref = getattr(tokenizer, "name_or_path", None) or model_id
+        vocabs[str(model_id)] = compute_vocab_key(tokenizer, model_ref)
+    return vocabs
+
+
+class RepoNgramPrewarmRequest(BaseModel):
+    """Request body for POST /admin/api/ngram/prewarm."""
+
+    repo_id: str
+    model: Optional[str] = None
+    vocab_key: Optional[str] = None
+    texts: list[str] | None = None
+    token_sequences: list[list[int]] | None = None
+    weight: int = 1
+
+
 @router.get("/api/ngram/stats")
 async def get_repo_ngram_stats(
     repo_id: str = "",
@@ -7682,12 +7714,76 @@ async def get_repo_ngram_stats(
     """Return dynamic per-repo N-gram effectiveness analytics."""
     from ..patches.mlx_lm_mtp.repo_ngram import get_repo_ngram_manager
 
-    return get_repo_ngram_manager().analytics_summary(
+    summary = get_repo_ngram_manager().analytics_summary(
         repo_id=repo_id,
         top_k=top_k,
         include_recent=include_recent,
         include_disk=include_disk,
     )
+    summary["loaded_vocabs"] = _collect_loaded_vocabs()
+    return summary
+
+
+@router.post("/api/ngram/prewarm")
+async def prewarm_repo_ngram(
+    payload: RepoNgramPrewarmRequest,
+    is_admin: bool = Depends(require_admin),
+):
+    """Non-destructively seed or merge N-grams for a repository table."""
+    from ..patches.mlx_lm_mtp.repo_ngram import (
+        RepoNgramConfig,
+        compute_vocab_key,
+        get_repo_ngram_manager,
+    )
+
+    repo_id = payload.repo_id.strip()
+    if not repo_id:
+        raise HTTPException(status_code=400, detail="repo_id must not be empty")
+
+    tokenizer = None
+    engine_pool = _get_engine_pool()
+    if engine_pool is not None:
+        entries = getattr(engine_pool, "_entries", None)
+        if isinstance(entries, dict):
+            entry = entries.get(payload.model) if payload.model else None
+            if entry is None and not payload.model and len(entries) == 1:
+                entry = next(iter(entries.values()))
+            engine = getattr(entry, "engine", None) if entry is not None else None
+            tokenizer = getattr(engine, "tokenizer", None) if engine is not None else None
+
+    vocab_key = (payload.vocab_key or "").strip()
+    if not vocab_key and tokenizer is not None:
+        model_ref = getattr(tokenizer, "name_or_path", None) or payload.model
+        vocab_key = compute_vocab_key(tokenizer, model_ref)
+    if not vocab_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Unable to resolve vocab_key; provide vocab_key or a loaded model.",
+        )
+
+    sequences: list[list[int]] = []
+    if payload.token_sequences:
+        sequences.extend([int(t) for t in seq] for seq in payload.token_sequences if seq)
+    if payload.texts:
+        if tokenizer is None or not callable(getattr(tokenizer, "encode", None)):
+            raise HTTPException(
+                status_code=400,
+                detail="texts requires a loaded model tokenizer; pass token_sequences instead.",
+            )
+        for text in payload.texts:
+            if text:
+                encoded = tokenizer.encode(text, add_special_tokens=False)
+                if encoded:
+                    sequences.append([int(t) for t in encoded])
+
+    table = get_repo_ngram_manager().get_or_create(repo_id, vocab_key)
+    result = table.prewarm_sequences(sequences, weight=payload.weight, persist=True)
+    return {
+        "status": "ok",
+        "repo_id": repo_id,
+        "vocab_key": vocab_key,
+        **result,
+    }
 
 
 @router.post("/api/ngram/stats/reset")

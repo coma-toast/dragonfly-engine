@@ -415,6 +415,30 @@ class RepoNgramTable:
             self._evict_if_needed_locked(now)
         return added
 
+    def prewarm_sequences(
+        self,
+        token_sequences: Sequence[Sequence[int]],
+        *,
+        weight: int = 1,
+        persist: bool = True,
+    ) -> Dict[str, Any]:
+        """Non-destructively merge token sequences into this table and optionally save."""
+        with self._lock:
+            before = self._total_entries
+            added = 0
+            for seq in token_sequences:
+                added += self.ingest(seq, weight=max(1, int(weight)))
+            after = self._total_entries
+            if persist and self.config.persist:
+                self.save()
+            return {
+                "entries_before": before,
+                "entries_after": after,
+                "entries_added": max(0, after - before),
+                "ingested_entries": added,
+                "total_entries": after,
+            }
+
     def ingest_stream_append(
         self,
         token_ids: Sequence[int],
@@ -457,6 +481,30 @@ class RepoNgramTable:
                 )
             self._evict_if_needed_locked(now)
         return added
+
+    def prewarm_sequences(
+        self,
+        token_sequences: Sequence[Sequence[int]],
+        *,
+        weight: int = 1,
+        persist: bool = True,
+    ) -> Dict[str, Any]:
+        """Non-destructively merge token sequences into this table and optionally save."""
+        with self._lock:
+            before = self._total_entries
+            added = 0
+            for seq in token_sequences:
+                added += self.ingest(seq, weight=max(1, int(weight)))
+            after = self._total_entries
+            if persist and self.config.persist:
+                self.save()
+            return {
+                "entries_before": before,
+                "entries_after": after,
+                "entries_added": max(0, after - before),
+                "ingested_entries": added,
+                "total_entries": after,
+            }
 
     def propose(
         self,

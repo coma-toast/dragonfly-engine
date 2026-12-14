@@ -240,6 +240,7 @@ Repository = "https://github.com/jundot/omlx"
 
 [project.scripts]
 omlx = "omlx.cli:main"
+dragonfly-engine = "omlx.cli:main"
 
 [tool.setuptools.dynamic]
 version = {attr = "omlx._version.__version__"}

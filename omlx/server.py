@@ -817,11 +817,18 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="oMLX API",
-    description="LLM inference, optimized for your Mac",
+    title="Dragonfly Engine (oMLX API)",
+    description="Dragonfly Engine -- LLM inference, optimized for your Mac",
     version=__version__,
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def _dragonfly_engine_header_middleware(request: FastAPIRequest, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Dragonfly-Engine", __version__)
+    return response
 
 # Include MCP routes
 from .api.mcp_routes import router as mcp_router
