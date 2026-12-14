@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for Dragonfly Engine overlay branding, loaded_vocabs, and HTTP prewarm."""
+
+from __future__ import annotations
+
+import tomllib
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import omlx
+from omlx.admin.auth import require_admin
+from omlx.admin.routes import router as admin_router
+from omlx.patches.mlx_lm_mtp import repo_ngram
+from omlx.patches.mlx_lm_mtp.repo_ngram import (
+    RepoNgramConfig,
+    RepoNgramManager,
+    RepoNgramTable,
+    compute_vocab_key,
+)
+
+
+class _FakeTokenizer:
+    vocab_size = 32000
+    name_or_path = "qwen4-test"
+
+    def encode(self, text: str, add_special_tokens: bool = False):
+        return [100 + (ord(ch) % 97) for ch in text]
+
+
+def test_dragonfly_engine_entrypoint_and_metadata():
+    pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    scripts = data["project"]["scripts"]
+    assert scripts["omlx"] == "omlx.cli:main"
+    assert scripts["dragonfly-engine"] == "omlx.cli:main"
+    assert hasattr(omlx, "__file__")
+
+    from omlx import server as omlx_server
+
+    assert "Dragonfly Engine" in omlx_server.app.title
+    with TestClient(omlx_server.app) as client:
+        resp = client.get("/health")
+        assert resp.headers.get("X-Dragonfly-Engine")
+
+
+def test_admin_ngram_loaded_vocabs_and_non_destructive_prewarm(tmp_path: Path):
+    tok = _FakeTokenizer()
+    expected_vk = compute_vocab_key(tok, tok.name_or_path)
+    mgr = RepoNgramManager()
+    cfg = RepoNgramConfig(min_n=3, max_n=8, persist=True, cache_dir=tmp_path)
+
+    # Seed existing table with verified hits and boosted TTL.
+    table = mgr.get_or_create("repo-alpha", expected_vk, config=cfg)
+    table.ingest([10, 20, 30, 40, 50, 60, 70, 80])
+    _, match = table.propose([10, 20, 30], limit=8)
+    assert match is not None
+    for _ in range(12):
+        table.observe_hit(match[0], match[1], accepted=4, drafted=4)
+    # Pin boosted TTL to 4800.0s to verify prewarm preserves it.
+    bucket = table._buckets[match[0]]
+    bucket[0].ttl_s = 4800.0
+    table.save()
+
+    fake_pool = SimpleNamespace(
+        _entries={
+            "qwen4-test": SimpleNamespace(
+                engine=SimpleNamespace(tokenizer=tok),
+            )
+        }
+    )
+
+    app = FastAPI()
+    app.include_router(admin_router)
+    app.dependency_overrides[require_admin] = lambda: True
+
+    with (
+        patch.object(repo_ngram, "get_repo_ngram_manager", return_value=mgr),
+        patch.object(repo_ngram, "DEFAULT_CACHE_DIR", tmp_path),
+        patch("omlx.admin.routes._get_engine_pool", return_value=fake_pool),
+        TestClient(app) as client,
+    ):
+        stats_resp = client.get("/admin/api/ngram/stats")
+        assert stats_resp.status_code == 200
+        stats_data = stats_resp.json()
+        assert stats_data["loaded_vocabs"]["qwen4-test"] == expected_vk
+
+        prewarm_resp = client.post(
+            "/admin/api/ngram/prewarm",
+            json={
+                "repo_id": "repo-alpha",
+                "model": "qwen4-test",
+                "texts": [
+                    "def validate_config(cfg): return cfg.get('timeout', 30)\n",
+                    "def load_config(cfg): return cfg.get('retries', 3)\n",
+                ],
+                "weight": 2,
+            },
+        )
+        assert prewarm_resp.status_code == 200
+        pw = prewarm_resp.json()
+        assert pw["status"] == "ok"
+        assert pw["vocab_key"] == expected_vk
+        assert pw["entries_added"] > 0
+
+        reloaded = RepoNgramTable.load("repo-alpha", expected_vk, config=cfg)
+        assert reloaded.total_hits == 12
+        preserved = reloaded._buckets[match[0]][0]
+        assert preserved.hits == 12
+        assert preserved.ttl_s == 4800.0
