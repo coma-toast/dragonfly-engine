@@ -1468,10 +1468,18 @@ def get_repo_ngram_manager() -> RepoNgramManager:
     return _MANAGER
 
 
+def _canonical_model_id(model: Any) -> int:
+    for attr in ("_language_model", "language_model"):
+        inner = getattr(model, attr, None)
+        if inner is not None:
+            return id(inner)
+    return id(model)
+
+
 def bind_uid(model: Any, uid: Any, table: RepoNgramTable) -> None:
     if model is None or uid is None or table is None:
         return
-    key = (id(model), uid)
+    key = (_canonical_model_id(model), uid)
     with _UID_LOCK:
         _UID_TABLES[key] = table
         _UID_REQ_STATS[key] = UidRequestStats(
@@ -1484,7 +1492,7 @@ def get_uid_table(model: Any, uid: Any) -> Optional[RepoNgramTable]:
     if model is None or uid is None:
         return None
     with _UID_LOCK:
-        return _UID_TABLES.get((id(model), uid))
+        return _UID_TABLES.get((_canonical_model_id(model), uid))
 
 
 def record_uid_cycle(
@@ -1503,7 +1511,7 @@ def record_uid_cycle(
     drafted_i = max(0, int(drafted))
     accepted_i = max(0, int(accepted))
     with _UID_LOCK:
-        stats = _UID_REQ_STATS.get((id(model), uid))
+        stats = _UID_REQ_STATS.get((_canonical_model_id(model), uid))
         if stats is None:
             return
         stats.cycles += 1
@@ -1549,7 +1557,7 @@ def finalize_uid_request_stats(
     """Build per-request N-gram summary and record it once into the bound table."""
     if model is None or uid is None:
         return None
-    key = (id(model), uid)
+    key = (_canonical_model_id(model), uid)
     table_to_record: Optional[RepoNgramTable] = None
     with _UID_LOCK:
         stats = _UID_REQ_STATS.get(key)
@@ -1600,7 +1608,7 @@ def finalize_uid_request_stats(
 def release_uid(model: Any, uid: Any) -> Optional[RepoNgramTable]:
     if model is None or uid is None:
         return None
-    key = (id(model), uid)
+    key = (_canonical_model_id(model), uid)
     with _UID_LOCK:
         _UID_REQ_STATS.pop(key, None)
         return _UID_TABLES.pop(key, None)
@@ -1609,7 +1617,7 @@ def release_uid(model: Any, uid: Any) -> Optional[RepoNgramTable]:
 def release_model(model: Any) -> None:
     if model is None:
         return
-    model_key = id(model)
+    model_key = _canonical_model_id(model)
     with _UID_LOCK:
         for key in [k for k in _UID_TABLES if k[0] == model_key]:
             _UID_TABLES.pop(key, None)

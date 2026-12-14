@@ -5256,6 +5256,14 @@ class VLMBatchedEngine(BaseEngine):
             repetition_context_size=kwargs.get("repetition_context_size"),
             no_repeat_ngram_size=kwargs.get("no_repeat_ngram_size", 0),
             ngram_window=kwargs.get("ngram_window", 0),
+            ngram_repo_id=kwargs.get("ngram_repo_id"),
+            ngram_min_n=kwargs.get("ngram_min_n", 3),
+            ngram_max_n=kwargs.get("ngram_max_n", 8),
+            ngram_max_continuation=kwargs.get("ngram_max_continuation", 15),
+            ngram_base_ttl_s=kwargs.get("ngram_base_ttl_s", 1800.0),
+            ngram_max_ttl_s=kwargs.get("ngram_max_ttl_s", 86400.0),
+            ngram_persist=bool(kwargs.get("ngram_persist", True)),
+            ast_draft_texts=kwargs.get("ast_draft_texts"),
             presence_penalty=presence_penalty,
             frequency_penalty=kwargs.get("frequency_penalty", 0.0),
             stop=stop or [],
@@ -5303,6 +5311,7 @@ class VLMBatchedEngine(BaseEngine):
             logprobs=output.logprobs,
             cached_tokens=output.cached_tokens,
             first_token_at=output.first_token_at,
+            repo_ngram_stats=getattr(output, "repo_ngram_stats", None),
         )
 
     async def stream_generate(
@@ -5382,6 +5391,14 @@ class VLMBatchedEngine(BaseEngine):
             repetition_context_size=kwargs.get("repetition_context_size"),
             no_repeat_ngram_size=kwargs.get("no_repeat_ngram_size", 0),
             ngram_window=kwargs.get("ngram_window", 0),
+            ngram_repo_id=kwargs.get("ngram_repo_id"),
+            ngram_min_n=kwargs.get("ngram_min_n", 3),
+            ngram_max_n=kwargs.get("ngram_max_n", 8),
+            ngram_max_continuation=kwargs.get("ngram_max_continuation", 15),
+            ngram_base_ttl_s=kwargs.get("ngram_base_ttl_s", 1800.0),
+            ngram_max_ttl_s=kwargs.get("ngram_max_ttl_s", 86400.0),
+            ngram_persist=bool(kwargs.get("ngram_persist", True)),
+            ast_draft_texts=kwargs.get("ast_draft_texts"),
             presence_penalty=presence_penalty,
             frequency_penalty=kwargs.get("frequency_penalty", 0.0),
             stop=stop or [],
@@ -5459,6 +5476,7 @@ class VLMBatchedEngine(BaseEngine):
                     benchmark_cache_block_size=int(
                         getattr(output, "benchmark_cache_block_size", 0) or 0
                     ),
+                    repo_ngram_stats=getattr(output, "repo_ngram_stats", None),
                 )
         except GeneratorExit:
             logger.info(f"[vlm_stream_generate] GeneratorExit for request {request_id}")

@@ -111,3 +111,32 @@ def test_admin_ngram_loaded_vocabs_and_non_destructive_prewarm(tmp_path: Path):
         preserved = reloaded._buckets[match[0]][0]
         assert preserved.hits == 12
         assert preserved.ttl_s == 4800.0
+
+
+def test_vlm_repo_ngram_canonical_model_id_and_wiring():
+    import inspect
+    from omlx.engine.vlm import VLMBatchedEngine
+
+    inner_lm = SimpleNamespace(name="inner_qwen4_lm")
+    outer_vlm = SimpleNamespace(language_model=inner_lm)
+    cfg = RepoNgramConfig()
+    tbl = RepoNgramTable("vlm-repo", "vk-vlm", config=cfg)
+
+    repo_ngram.bind_uid(outer_vlm, 77, tbl)
+    try:
+        assert repo_ngram.get_uid_table(inner_lm, 77) is tbl
+        assert repo_ngram.get_uid_table(outer_vlm, 77) is tbl
+        repo_ngram.record_uid_cycle(inner_lm, 77, source="repo", drafted=3, accepted=2, key_len=4)
+        summary = repo_ngram.finalize_uid_request_stats(outer_vlm, 77, completion_tokens=10)
+        assert summary is not None
+        assert summary["repo_id"] == "vlm-repo"
+        assert summary["repo_ngram_accepted"] == 2
+    finally:
+        repo_ngram.release_uid(outer_vlm, 77)
+
+    gen_src = inspect.getsource(VLMBatchedEngine.generate)
+    stream_src = inspect.getsource(VLMBatchedEngine.stream_generate)
+    for src in (gen_src, stream_src):
+        assert "ngram_repo_id=kwargs.get(\"ngram_repo_id\")" in src
+        assert "ast_draft_texts=kwargs.get(\"ast_draft_texts\")" in src
+        assert "repo_ngram_stats=getattr(output, \"repo_ngram_stats\", None)" in src
