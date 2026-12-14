@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Superseded:** This standalone Python CLI plan has been superseded by [`docs/plan-dragonfly-platform.md`](plan-dragonfly-platform.md) (parent `JD-370`, subtasks `JD-371`–`JD-379`), which implements the Repo N-Gram Optimizer natively in Go inside **Dragonfly** (`internal/ngramopt/`) alongside the Dragonfly rebrand, **Dragonfly Engine** (`omlx`) overlay, and optional bidirectional bridge. Python subtasks `JD-361`–`JD-366` are cancelled in favor of the unified breakdown.
+
 # Implementation Plan: Repo N-Gram Cache Optimizer (`repo-ngram-opt`)
 
 Standalone `uv`-managed global agent skill and Python CLI that analyzes Python/TS/JS/Go/Rust repositories for token-level N-gram fragmentation, scores refactors via real-tokenizer `RepoNgramTable` simulation, applies test-gated edits with atomic rollback, and non-destructively pre-warms oMLX's `~/.omlx/cache/ngram/` snapshots.
