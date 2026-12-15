@@ -53,6 +53,9 @@ def _key(a: int, b: int, c: int) -> int:
     return (a << (2 * _KEY_BITS)) | (b << _KEY_BITS) | c
 
 
+_ADAPTIVE_LADDER = (3, 5, 7, 11, 15)
+
+
 class ContextCopy:
     """Suffix lookup over one request's committed tokens.
 
@@ -67,13 +70,18 @@ class ContextCopy:
         *,
         wide_after_one_window: bool = False,
         repo_table: Optional[Any] = None,
+        skip_initial_repo_ingest: bool = False,
+        adaptive_repo_draft: bool = False,
     ) -> None:
         """``wide_window``: the target verifies 16-row windows (MAX_COPY + 1)."""
         self._wide_window = wide_window
         self._wide_match = MAX_COPY + 1 if wide_after_one_window else _MAX_MATCH
         self._repo_table = repo_table
+        self._skip_initial_repo_ingest = skip_initial_repo_ingest
+        self._adaptive_repo_draft = adaptive_repo_draft and repo_table is not None
         self._last_source: Optional[str] = None
         self._last_repo_match: Optional[tuple] = None
+        self._last_min_block: Optional[int] = None
         self._ids: List[int] = []
         self._sorted_keys = np.zeros(0, dtype=np.int64)
         self._sorted_ends = np.zeros(0, dtype=np.int64)
@@ -81,6 +89,19 @@ class ContextCopy:
         self._misses = 0
         self._quiet = 0
         self._wide = False
+        self._prompt_tokens = 0
+        self._generated_tokens = 0
+        self._repo_streak = 0
+        self._repo_misses = 0
+        self._repo_quiet = 0
+        self._repo_prev_full_accept = False
+        start_budget = (
+            int(getattr(getattr(repo_table, "config", None), "start_draft_tokens", 3))
+            if repo_table is not None
+            else 3
+        )
+        self._start_draft_tokens = max(_MIN_COPY, min(MAX_COPY, start_budget))
+        self._repo_draft_budget = self._start_draft_tokens
 
     @property
     def wide_window(self) -> bool:
@@ -97,6 +118,8 @@ class ContextCopy:
         return None
 
     def _rebuild(self, history: Sequence[int]) -> None:
+        if self._prompt_tokens == 0 and history:
+            self._prompt_tokens = len(history)
         self._ids = list(history)
         self._recent = {}
         if len(history) < 3:
@@ -135,14 +158,87 @@ class ContextCopy:
                     recent[key] = [end]
                 else:
                     bucket.append(end)
+        if committed:
+            self._generated_tokens += len(committed)
         if self._repo_table is not None:
             if rebuilt:
-                self._repo_table.ingest(ids)
+                if not self._skip_initial_repo_ingest:
+                    self._repo_table.ingest(ids)
             elif committed:
                 self._repo_table.ingest_stream_append(ids, prev_len)
         return bool(rebuilt)
 
-    def propose(self, limit: int, wide_limit: int | None = None) -> List[int]:
+    def _repo_adaptive_params(
+        self, min_block: Optional[int] = None
+    ) -> Optional[tuple[int, Optional[int], int, float, bool, bool]]:
+        cfg = getattr(self._repo_table, "config", None)
+        min_n = int(getattr(cfg, "min_n", 3))
+        max_n = int(getattr(cfg, "max_n", 8))
+        min_n_short = int(getattr(cfg, "min_n_short", 5))
+        max_cont = int(getattr(cfg, "max_continuation", MAX_COPY))
+        prompt_thresh = int(getattr(cfg, "complexity_prompt_threshold", 4096))
+
+        gen = self._generated_tokens
+        prompt = self._prompt_tokens
+        streak = self._repo_streak
+        block_gate = min_block is not None and min_block > self._start_draft_tokens
+
+        if block_gate:
+            if streak == 0 and gen < 24 and prompt < prompt_thresh:
+                return None
+            eff_floor = int(min_block)
+            if streak == 0:
+                min_order = min(max_n, max(min_n_short, 6))
+                min_acc = 0.65
+                allow_wide = False
+                max_draft = eff_floor
+            else:
+                min_order = min(max_n, min_n_short)
+                min_acc = 0.65
+                allow_wide = bool(self._wide_window and self._repo_prev_full_accept)
+                max_draft = min(max(eff_floor, self._repo_draft_budget), max_cont)
+            return max_draft, eff_floor, min_order, min_acc, False, allow_wide
+
+        if (
+            streak >= 2
+            or gen >= 96
+            or (prompt >= 4 * prompt_thresh and gen >= 32)
+        ):
+            complexity_cap = min(MAX_COPY, max_cont)
+            min_order = max(min_n, min_n_short - 1)
+            min_acc = 0.40
+            allow_wide = bool(
+                self._wide_window and self._repo_prev_full_accept and streak >= 1
+            )
+        elif (
+            streak >= 1
+            or gen >= 24
+            or (prompt >= prompt_thresh and gen >= 12)
+        ):
+            complexity_cap = 7 if (gen >= 64 or prompt >= 3 * prompt_thresh) else 5
+            min_order = min(max_n, min_n_short)
+            min_acc = 0.45
+            allow_wide = False
+        else:
+            complexity_cap = self._start_draft_tokens
+            min_order = min(max_n, max(min_n_short, 6))
+            min_acc = 0.50
+            allow_wide = False
+
+        if streak >= 2 and self._repo_prev_full_accept:
+            max_draft = min(self._repo_draft_budget, max_cont)
+        else:
+            max_draft = min(self._repo_draft_budget, complexity_cap, max_cont)
+        max_draft = max(self._start_draft_tokens, max_draft)
+        return max_draft, None, min_order, min_acc, False, allow_wide
+
+    def propose(
+        self,
+        limit: int,
+        wide_limit: int | None = None,
+        *,
+        min_block: Optional[int] = None,
+    ) -> List[int]:
         """Tokens that followed the longest earlier match of the tail.
 
         Checks intra-request suffix history first, then falls back to the
@@ -153,6 +249,7 @@ class ContextCopy:
         """
         self._last_source = None
         self._last_repo_match = None
+        self._last_min_block = None
         if self._quiet:
             self._quiet -= 1
             return []
@@ -197,30 +294,129 @@ class ContextCopy:
                     return copied
 
         if self._repo_table is not None:
-            drafts, match = self._repo_table.propose(
-                ids,
-                limit,
-                wide_window=self._wide_window,
-                wide_limit=wide_limit,
-            )
+            if self._adaptive_repo_draft:
+                if self._repo_quiet > 0:
+                    self._repo_quiet -= 1
+                    return []
+                params = self._repo_adaptive_params(min_block=min_block)
+                if params is None:
+                    return []
+                (
+                    max_draft,
+                    min_draft,
+                    min_order,
+                    min_acc,
+                    allow_cold_short,
+                    allow_wide,
+                ) = params
+                drafts, match = self._repo_table.propose(
+                    ids,
+                    limit,
+                    wide_window=allow_wide,
+                    wide_limit=wide_limit,
+                    max_draft_tokens=max_draft,
+                    min_draft_tokens=min_draft,
+                    min_order=min_order,
+                    min_accept_rate=min_acc,
+                    allow_cold_short=allow_cold_short,
+                )
+            else:
+                drafts, match = self._repo_table.propose(
+                    ids,
+                    limit,
+                    wide_window=self._wide_window,
+                    wide_limit=wide_limit,
+                    min_draft_tokens=min_block,
+                )
             if len(drafts) >= _MIN_COPY and match is not None:
                 self._last_source = "repo"
                 self._last_repo_match = match
+                self._last_min_block = min_block
                 return drafts
         return []
+
+    def _step_budget(self, direction: int, *, floor: Optional[int] = None) -> None:
+        max_cont = int(
+            getattr(getattr(self._repo_table, "config", None), "max_continuation", MAX_COPY)
+        )
+        base = max(self._start_draft_tokens, int(floor)) if floor is not None else self._start_draft_tokens
+        ladder = tuple(v for v in _ADAPTIVE_LADDER if base <= v <= max_cont)
+        if not ladder:
+            ladder = (min(base, max_cont),)
+        elif base not in ladder and base <= max_cont:
+            ladder = (base,) + ladder
+        cur = max(self._repo_draft_budget, ladder[0])
+        if direction > 0:
+            for val in ladder:
+                if val > cur:
+                    self._repo_draft_budget = val
+                    return
+            self._repo_draft_budget = ladder[-1]
+        elif direction < 0:
+            for val in reversed(ladder):
+                if val < cur:
+                    self._repo_draft_budget = val
+                    return
+            self._repo_draft_budget = ladder[0]
 
     def observe(self, accepted: int, drafted: int) -> None:
         """Allow a wide copy after one accepted whole; pause copies after
         several rounds whose first token missed."""
+        last_source = self._last_source
         if (
-            self._last_source == "repo"
+            last_source == "repo"
             and self._last_repo_match is not None
             and self._repo_table is not None
         ):
             key, cont = self._last_repo_match
             self._repo_table.observe_hit(key, cont, accepted=accepted, drafted=drafted)
+            if self._adaptive_repo_draft:
+                ratio = (accepted / drafted) if drafted > 0 else 0.0
+                block_gate = (
+                    self._last_min_block is not None
+                    and self._last_min_block > self._start_draft_tokens
+                )
+                if block_gate:
+                    floor = int(self._last_min_block)
+                    if drafted > 0 and (ratio >= 0.75 or accepted >= drafted - 1):
+                        self._repo_streak += 1
+                        self._repo_misses = 0
+                        self._repo_prev_full_accept = accepted >= drafted
+                        self._step_budget(+1, floor=floor)
+                    elif ratio >= 0.60 and accepted > 0:
+                        self._repo_misses = 0
+                        self._repo_prev_full_accept = False
+                    else:
+                        self._repo_streak = 0
+                        self._repo_prev_full_accept = False
+                        self._step_budget(-1, floor=floor)
+                        self._repo_misses += 1
+                        if self._repo_misses >= 2:
+                            self._repo_misses = 0
+                            self._repo_quiet = 10
+                else:
+                    if drafted > 0 and (accepted >= max(2, drafted - 1) or ratio >= 0.70):
+                        self._repo_streak += 1
+                        self._repo_misses = 0
+                        self._repo_prev_full_accept = accepted >= drafted
+                        self._step_budget(+1)
+                    elif accepted > 0 and ratio >= 0.40:
+                        self._repo_misses = 0
+                        self._repo_prev_full_accept = False
+                    else:
+                        self._repo_streak = 0
+                        self._repo_prev_full_accept = False
+                        self._step_budget(-1)
+                        self._repo_misses += 1
+                        if self._repo_misses >= 3:
+                            self._repo_misses = 0
+                            self._repo_quiet = 6
         self._last_source = None
         self._last_repo_match = None
+        self._last_min_block = None
+
+        if last_source == "repo" and self._adaptive_repo_draft:
+            return
 
         self._wide = accepted == drafted
         if accepted:

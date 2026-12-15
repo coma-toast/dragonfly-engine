@@ -4919,6 +4919,11 @@ def _context_copy_drafts(
         cap = _max_verify_rows(gen_batch.model)
         uids = getattr(gen_batch, "uids", None)
         repo_table = _repo_ngram.get_uid_table(gen_batch.model, uids[0]) if uids else None
+        adaptive_repo_draft = (
+            bool(getattr(getattr(repo_table, "config", None), "adaptive_draft", True))
+            if repo_table is not None
+            else False
+        )
         state.context_copy = _context_copy.ContextCopy(
             wide_window=(
                 cap > _context_copy.MAX_COPY
@@ -4929,6 +4934,8 @@ def _context_copy_drafts(
                 _drafter_for(gen_batch.model), "wide_after_one_window", False
             ),
             repo_table=repo_table,
+            skip_initial_repo_ingest=repo_table is not None,
+            adaptive_repo_draft=adaptive_repo_draft,
         )
     copier = state.context_copy
     state.copy_untimed = copier.extend(gen_batch.tokens[0], committed_ids)
@@ -4943,11 +4950,11 @@ def _context_copy_drafts(
     if block is None:
         return copier.propose(room)
     if copier.wide_window:
-        copied = copier.propose(min(room, block), wide_limit=room)
+        copied = copier.propose(min(room, block), wide_limit=room, min_block=block)
         if len(copied) > block:
             return copied
     else:
-        copied = copier.propose(min(room, block))
+        copied = copier.propose(min(room, block), min_block=block)
     return copied if len(copied) == block else []
 
 

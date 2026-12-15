@@ -365,6 +365,8 @@ class ChatCompletionRequest(BaseModel):
     ngram_base_ttl_s: Optional[float] = Field(default=None, gt=0)
     ngram_max_ttl_s: Optional[float] = Field(default=None, gt=0)
     ngram_persist: Optional[bool] = None
+    ngram_adaptive_draft: Optional[bool] = None
+    ngram_start_draft_tokens: Optional[int] = Field(default=None, ge=2, le=15)
     ast_draft_texts: Optional[List[str]] = None
     # Not in OpenAI's API; vLLM and llama.cpp's server take the same field.
     # The model's own stop tokens don't end generation: only max_tokens and the
@@ -576,6 +578,8 @@ class CompletionRequest(BaseModel):
     ngram_base_ttl_s: Optional[float] = Field(default=None, gt=0)
     ngram_max_ttl_s: Optional[float] = Field(default=None, gt=0)
     ngram_persist: Optional[bool] = None
+    ngram_adaptive_draft: Optional[bool] = None
+    ngram_start_draft_tokens: Optional[int] = Field(default=None, ge=2, le=15)
     ast_draft_texts: Optional[List[str]] = None
     # Not in OpenAI's API; vLLM and llama.cpp's server take the same field.
     # The model's own stop tokens don't end generation: only max_tokens and the

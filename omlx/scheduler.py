@@ -6332,6 +6332,20 @@ class Scheduler:
             base_ttl_s=getattr(params, "ngram_base_ttl_s", 1800.0),
             max_ttl_s=getattr(params, "ngram_max_ttl_s", 86400.0),
             persist=bool(getattr(params, "ngram_persist", True)),
+            adaptive_draft=bool(
+                getattr(
+                    params,
+                    "ngram_adaptive_draft",
+                    _repo_ngram.DEFAULT_ADAPTIVE_DRAFT,
+                )
+            ),
+            start_draft_tokens=int(
+                getattr(
+                    params,
+                    "ngram_start_draft_tokens",
+                    _repo_ngram.DEFAULT_START_DRAFT_TOKENS,
+                )
+            ),
         )
         model_ref = getattr(self.tokenizer, "name_or_path", None) or getattr(
             self.config, "model_path", None
@@ -6342,25 +6356,13 @@ class Scheduler:
         )
         prompt_ids = getattr(request, "prompt_token_ids", None)
         if prompt_ids:
-            table.ingest(prompt_ids)
+            table.ingest_prompt_incremental(prompt_ids)
         ast_texts = getattr(params, "ast_draft_texts", None)
         if ast_texts and getattr(self, "tokenizer", None) is not None:
             encode = getattr(self.tokenizer, "encode", None)
             if callable(encode):
                 for snippet in ast_texts:
-                    if not isinstance(snippet, str) or not snippet:
-                        continue
-                    try:
-                        ids = encode(snippet, add_special_tokens=False)
-                    except TypeError:
-                        try:
-                            ids = encode(snippet)
-                        except Exception:
-                            ids = None
-                    except Exception:
-                        ids = None
-                    if ids:
-                        table.ingest(ids, weight=2)
+                    table.ingest_dedup_text(snippet, encode, weight=2)
         _repo_ngram.bind_uid(self.model, uid, table)
 
     def _finalize_repo_ngram_request_stats(

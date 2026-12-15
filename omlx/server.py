@@ -2206,6 +2206,8 @@ def _repo_ngram_kwargs(request, http_request=None) -> dict[str, Any]:
         "ngram_base_ttl_s",
         "ngram_max_ttl_s",
         "ngram_persist",
+        "ngram_adaptive_draft",
+        "ngram_start_draft_tokens",
         "ast_draft_texts",
     ):
         val = getattr(request, field_name, None)

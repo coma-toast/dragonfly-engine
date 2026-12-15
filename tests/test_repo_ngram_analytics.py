@@ -200,7 +200,14 @@ def test_analytics_persistence_and_legacy_v1_backcompat(tmp_path: Path):
 
 def test_uid_cycle_tracking_mtp_chain_and_usage_serialization(monkeypatch, tmp_path: Path):
     clock = _FakeClock()
-    cfg = RepoNgramConfig(min_n=3, max_n=6, max_continuation=15, persist=False, cache_dir=tmp_path)
+    cfg = RepoNgramConfig(
+        min_n=3,
+        max_n=6,
+        max_continuation=15,
+        persist=False,
+        adaptive_draft=False,
+        cache_dir=tmp_path,
+    )
     table = RepoNgramTable("repo-uid", "vk1", config=cfg, clock=clock)
     table.ingest([10, 11, 12, 13, 14, 15, 21, 22, 23, 24])
 

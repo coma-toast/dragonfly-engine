@@ -44,6 +44,11 @@ DEFAULT_MIN_CONTINUATION = 2
 DEFAULT_MAX_CONTINUATION = 15
 MAX_ALLOWED_CONTINUATION = 32
 DEFAULT_NARROW_COPY = 7
+DEFAULT_ADAPTIVE_DRAFT = True
+DEFAULT_START_DRAFT_TOKENS = 3
+DEFAULT_MIN_N_SHORT = 5
+DEFAULT_COMPLEXITY_PROMPT_THRESHOLD = 4096
+DEFAULT_COMPLEXITY_GEN_STEP = 32
 DEFAULT_CACHE_DIR = Path.home() / ".omlx" / "cache" / "ngram"
 _SNAPSHOT_VERSION = 1
 
@@ -66,6 +71,11 @@ class RepoNgramConfig:
     persist: bool = True
     cache_dir: Optional[Path] = None
     persist_interval_s: float = 30.0
+    adaptive_draft: bool = DEFAULT_ADAPTIVE_DRAFT
+    start_draft_tokens: int = DEFAULT_START_DRAFT_TOKENS
+    min_n_short: int = DEFAULT_MIN_N_SHORT
+    complexity_prompt_threshold: int = DEFAULT_COMPLEXITY_PROMPT_THRESHOLD
+    complexity_gen_step: int = DEFAULT_COMPLEXITY_GEN_STEP
 
     def __post_init__(self) -> None:
         self.min_n = max(2, min(MAX_ALLOWED_N, int(self.min_n)))
@@ -86,6 +96,16 @@ class RepoNgramConfig:
         self.max_ttl_s = max(self.base_ttl_s, float(self.max_ttl_s))
         self.max_consecutive_misses = max(1, int(self.max_consecutive_misses))
         self.persist_interval_s = max(0.0, float(self.persist_interval_s))
+        self.adaptive_draft = bool(self.adaptive_draft)
+        self.start_draft_tokens = max(
+            self.min_continuation,
+            min(self.narrow_copy, int(self.start_draft_tokens)),
+        )
+        self.min_n_short = max(self.min_n, min(self.max_n, int(self.min_n_short)))
+        self.complexity_prompt_threshold = max(
+            128, int(self.complexity_prompt_threshold)
+        )
+        self.complexity_gen_step = max(8, int(self.complexity_gen_step))
         if self.cache_dir is not None and not isinstance(self.cache_dir, Path):
             self.cache_dir = Path(self.cache_dir)
 
@@ -232,6 +252,8 @@ class RepoNgramTable:
         self.total_mtp_head_accepted = 0
         self._by_order: Dict[int, Dict[str, int]] = {}
         self._recent_requests: deque[Dict[str, Any]] = deque(maxlen=50)
+        self._seen_text_hashes: OrderedDict[str, None] = OrderedDict()
+        self._seen_chunk_hashes: OrderedDict[bytes, None] = OrderedDict()
 
     @staticmethod
     def _new_order_counters() -> Dict[str, int]:
@@ -415,29 +437,93 @@ class RepoNgramTable:
             self._evict_if_needed_locked(now)
         return added
 
-    def prewarm_sequences(
+    def ingest_dedup_text(
         self,
-        token_sequences: Sequence[Sequence[int]],
+        snippet: str,
+        encode_fn: Callable[..., Any],
         *,
-        weight: int = 1,
-        persist: bool = True,
-    ) -> Dict[str, Any]:
-        """Non-destructively merge token sequences into this table and optionally save."""
+        weight: int = 2,
+    ) -> int:
+        """Encode and ingest ``snippet`` at most once per unique SHA-256 content hash."""
+        if not isinstance(snippet, str) or not snippet:
+            return 0
+        digest = hashlib.sha256(snippet.encode("utf-8", "replace")).hexdigest()
         with self._lock:
-            before = self._total_entries
-            added = 0
-            for seq in token_sequences:
-                added += self.ingest(seq, weight=max(1, int(weight)))
-            after = self._total_entries
-            if persist and self.config.persist:
-                self.save()
-            return {
-                "entries_before": before,
-                "entries_after": after,
-                "entries_added": max(0, after - before),
-                "ingested_entries": added,
-                "total_entries": after,
-            }
+            if digest in self._seen_text_hashes:
+                self._seen_text_hashes.move_to_end(digest)
+                return 0
+        try:
+            ids = encode_fn(snippet, add_special_tokens=False)
+        except TypeError:
+            try:
+                ids = encode_fn(snippet)
+            except Exception:
+                ids = None
+        except Exception:
+            ids = None
+        if not ids:
+            return 0
+        added = self.ingest(ids, weight=weight)
+        with self._lock:
+            self._seen_text_hashes[digest] = None
+            self._seen_text_hashes.move_to_end(digest)
+            while len(self._seen_text_hashes) > 512:
+                self._seen_text_hashes.popitem(last=False)
+        return added
+
+    def ingest_prompt_incremental(
+        self,
+        prompt_ids: Sequence[int],
+        *,
+        chunk_size: int = 256,
+        max_new_tokens: int = 4096,
+    ) -> int:
+        """Index only previously unseen chunks of ``prompt_ids`` to keep multi-turn TTFT flat."""
+        cfg = self.config
+        n_toks = len(prompt_ids)
+        if n_toks < cfg.min_n + cfg.min_continuation:
+            return 0
+        cs = max(32, int(chunk_size))
+        total_added = 0
+        pending_tokens: List[int] = []
+
+        def _flush_pending() -> None:
+            nonlocal total_added, pending_tokens
+            if not pending_tokens:
+                return
+            seg = (
+                pending_tokens[-max_new_tokens:]
+                if max_new_tokens > 0 and len(pending_tokens) > max_new_tokens
+                else pending_tokens
+            )
+            total_added += self.ingest(seg, max_tokens=max_new_tokens)
+            pending_tokens = []
+
+        for start in range(0, n_toks, cs):
+            end = min(n_toks, start + cs)
+            is_complete = (end - start) == cs
+            if is_complete:
+                raw_chunk = ",".join(str(int(t)) for t in prompt_ids[start:end]).encode("ascii")
+                chunk_digest = hashlib.blake2b(raw_chunk, digest_size=12).digest()
+                with self._lock:
+                    seen = chunk_digest in self._seen_chunk_hashes
+                    if seen:
+                        self._seen_chunk_hashes.move_to_end(chunk_digest)
+                if seen:
+                    _flush_pending()
+                    continue
+                with self._lock:
+                    self._seen_chunk_hashes[chunk_digest] = None
+                    self._seen_chunk_hashes.move_to_end(chunk_digest)
+                    while len(self._seen_chunk_hashes) > 2048:
+                        self._seen_chunk_hashes.popitem(last=False)
+            if not pending_tokens and start > 0:
+                overlap_start = max(0, start - cfg.max_n)
+                pending_tokens.extend(int(t) for t in prompt_ids[overlap_start:start])
+            pending_tokens.extend(int(t) for t in prompt_ids[start:end])
+
+        _flush_pending()
+        return total_added
 
     def ingest_stream_append(
         self,
@@ -513,10 +599,22 @@ class RepoNgramTable:
         *,
         wide_window: bool = False,
         wide_limit: Optional[int] = None,
+        max_draft_tokens: Optional[int] = None,
+        min_draft_tokens: Optional[int] = None,
+        min_order: Optional[int] = None,
+        min_accept_rate: Optional[float] = None,
+        allow_cold_short: bool = True,
     ) -> Tuple[List[int], Optional[Tuple[Tuple[int, ...], Tuple[int, ...]]]]:
         """Propose draft continuation tokens for the current sequence tail."""
         cfg = self.config
-        if limit < cfg.min_continuation or len(tail_ids) < cfg.min_n:
+        eff_min_cont = (
+            max(cfg.min_continuation, int(min_draft_tokens))
+            if min_draft_tokens is not None
+            else cfg.min_continuation
+        )
+        if limit < eff_min_cont or len(tail_ids) < cfg.min_n:
+            return [], None
+        if max_draft_tokens is not None and max_draft_tokens < eff_min_cont:
             return [], None
 
         now = self._clock()
@@ -527,6 +625,11 @@ class RepoNgramTable:
 
         max_probe = min(cfg.max_n, len(tail_ids))
         tail = [int(t) for t in tail_ids[-max_probe:]]
+        eff_min_n = (
+            cfg.min_n
+            if min_order is None
+            else max(cfg.min_n, min(cfg.max_n, int(min_order)))
+        )
 
         with self._lock:
             self.total_lookups += 1
@@ -535,10 +638,34 @@ class RepoNgramTable:
                 bucket = self._prune_bucket_locked(key, now)
                 for entry in bucket:
                     if (
-                        len(entry.continuation) < cfg.min_continuation
+                        len(entry.continuation) < eff_min_cont
                         or entry.consecutive_misses >= cfg.max_consecutive_misses
                     ):
                         continue
+                    entry_acc = (
+                        entry.accepted_tokens / entry.proposed_tokens
+                        if entry.proposed_tokens > 0
+                        else 0.0
+                    )
+                    if (
+                        min_accept_rate is not None
+                        and entry.proposed_tokens >= 6
+                        and entry_acc < min_accept_rate
+                    ):
+                        continue
+                    if n < eff_min_n:
+                        proven_floor = (
+                            min_accept_rate if min_accept_rate is not None else 0.50
+                        )
+                        if not (
+                            entry.hits >= 2
+                            and entry.proposed_tokens >= 4
+                            and entry_acc >= proven_floor
+                        ):
+                            continue
+                    if not allow_cold_short and entry.hits == 0 and n < 5:
+                        if not (n >= 4 and entry.occurrences >= 3):
+                            continue
                     score = entry.priority_score(n, cfg.min_n, now)
                     if score > best_score:
                         best_score = score
@@ -549,19 +676,25 @@ class RepoNgramTable:
             if best_entry is None or best_key is None:
                 return [], None
 
-            can_wide = wide_window and (
-                best_entry.hits >= 1
-                or best_key_len >= 6
-                or best_entry.occurrences >= 3
+            can_wide = (
+                wide_window
+                and (max_draft_tokens is None or max_draft_tokens > cfg.narrow_copy)
+                and (
+                    best_entry.hits >= 1
+                    or best_key_len >= 6
+                    or best_entry.occurrences >= 3
+                )
             )
             if can_wide:
                 cap = limit if wide_limit is None else wide_limit
                 take = min(cap, cfg.max_continuation)
             else:
                 take = min(limit, cfg.narrow_copy, cfg.max_continuation)
+            if max_draft_tokens is not None:
+                take = min(take, max(eff_min_cont, int(max_draft_tokens)))
 
             drafts = list(best_entry.continuation[:take])
-            if len(drafts) < cfg.min_continuation:
+            if len(drafts) < eff_min_cont:
                 return [], None
             self.lookup_matches += 1
             if len(drafts) > cfg.narrow_copy:

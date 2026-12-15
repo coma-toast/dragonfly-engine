@@ -289,9 +289,19 @@ def test_context_copy_integration_and_streaming_no_double_count(tmp_path: Path):
     assert copier3.last_source == "context"
 
 
-def test_batch_generator_mtp_cycle_records_repo_ngram_stats(monkeypatch, tmp_path: Path):
+@pytest.mark.parametrize("adaptive_draft,expected_len", [(False, 4), (True, 3)])
+def test_batch_generator_mtp_cycle_records_repo_ngram_stats(
+    monkeypatch, tmp_path: Path, adaptive_draft: bool, expected_len: int
+):
     clock = _FakeClock()
-    cfg = RepoNgramConfig(min_n=3, max_n=6, max_continuation=15, persist=False, cache_dir=tmp_path)
+    cfg = RepoNgramConfig(
+        min_n=3,
+        max_n=6,
+        max_continuation=15,
+        persist=False,
+        adaptive_draft=adaptive_draft,
+        cache_dir=tmp_path,
+    )
     table = RepoNgramTable("repo-mtp", "vocab1", config=cfg, clock=clock)
     table.ingest([10, 11, 12, 13, 14, 15, 21, 22, 23, 24])
 
@@ -325,7 +335,7 @@ def test_batch_generator_mtp_cycle_records_repo_ngram_stats(monkeypatch, tmp_pat
         )
 
         copied = bg._context_copy_drafts(batch, state, [15])
-        assert copied == [21, 22, 23, 24]
+        assert copied == [21, 22, 23, 24][:expected_len]
         assert state.context_copy.last_source == "repo"
 
         # Now run a verify cycle whose drafts came from repo_table.
@@ -356,10 +366,10 @@ def test_batch_generator_mtp_cycle_records_repo_ngram_stats(monkeypatch, tmp_pat
 
         assert state.stats.copy_cycles == 1
         assert state.stats.repo_ngram_cycles == 1
-        assert state.stats.repo_ngram_drafted == 4
-        assert state.stats.repo_ngram_accepted == 4
+        assert state.stats.repo_ngram_drafted == expected_len
+        assert state.stats.repo_ngram_accepted == expected_len
         assert table.total_hits == 1
-        assert table.total_accepted_tokens == 4
+        assert table.total_accepted_tokens == expected_len
     finally:
         repo_ngram.release_model(model)
 
@@ -408,6 +418,8 @@ def test_api_models_server_headers_and_scheduler_lifecycle(monkeypatch, tmp_path
     assert defaults.ngram_min_n == 3
     assert defaults.ngram_max_n == 8
     assert defaults.ngram_max_continuation == 15
+    assert defaults.ngram_adaptive_draft is True
+    assert defaults.ngram_start_draft_tokens == 3
 
     # Scheduler bind + release lifecycle with isolated manager & temp cache_dir.
     mgr = RepoNgramManager()
@@ -460,3 +472,317 @@ def test_api_models_server_headers_and_scheduler_lifecycle(monkeypatch, tmp_path
         repo_ngram.release_model(model)
         mgr.clear()
         monkeypatch.setattr(repo_ngram, "DEFAULT_CACHE_DIR", orig_default)
+
+
+def test_adaptive_repo_ngram_short_turn_cap_and_cold_short_suppression(tmp_path: Path):
+    from omlx.patches.mlx_lm_mtp.context_copy import ContextCopy
+
+    clock = _FakeClock()
+    cfg = RepoNgramConfig(
+        min_n=3,
+        max_n=8,
+        min_n_short=5,
+        max_continuation=15,
+        persist=False,
+        adaptive_draft=True,
+        start_draft_tokens=3,
+        cache_dir=tmp_path,
+    )
+    table = RepoNgramTable("repo-short", "vk1", config=cfg, clock=clock)
+    # Cold 3-gram (key length 3, never seen >2 occurrences)
+    table.ingest([100, 101, 102, 201, 202, 203, 204, 205])
+    # 6-gram with 16 continuation tokens
+    table.ingest(
+        [10, 11, 12, 13, 14, 15] + list(range(300, 316)),
+        weight=2,
+    )
+
+    copier = ContextCopy(
+        wide_window=False,
+        repo_table=table,
+        skip_initial_repo_ingest=True,
+        adaptive_repo_draft=True,
+    )
+    copier.extend([100, 101], [102])
+    # Cold 3-gram is suppressed on tier 0 (short/early turn)
+    assert copier.propose(15) == []
+
+    copier2 = ContextCopy(
+        wide_window=False,
+        repo_table=table,
+        skip_initial_repo_ingest=True,
+        adaptive_repo_draft=True,
+    )
+    copier2.extend([10, 11, 12, 13, 14], [15])
+    # 6-gram matches on tier 0, but draft length is capped at start_draft_tokens=3
+    drafts = copier2.propose(15)
+    assert drafts == [300, 301, 302]
+    assert copier2.last_source == "repo"
+
+
+def test_adaptive_repo_ngram_progressive_streak_ramp_and_miss_cooldown(tmp_path: Path):
+    from omlx.patches.mlx_lm_mtp.context_copy import ContextCopy
+
+    clock = _FakeClock()
+    cfg = RepoNgramConfig(
+        min_n=3,
+        max_n=8,
+        min_n_short=5,
+        max_continuation=15,
+        narrow_copy=7,
+        persist=False,
+        adaptive_draft=True,
+        start_draft_tokens=3,
+        cache_dir=tmp_path,
+    )
+    table = RepoNgramTable("repo-ramp", "vk1", config=cfg, clock=clock)
+    cont = list(range(400, 420))
+    prefixes = [[10 + step * 10 + i for i in range(6)] for step in range(9)]
+    for prefix in prefixes:
+        table.ingest(prefix + cont)
+
+    copier = ContextCopy(
+        wide_window=True,
+        repo_table=table,
+        skip_initial_repo_ingest=True,
+        adaptive_repo_draft=True,
+    )
+    copier.extend(prefixes[0][:-1], [prefixes[0][-1]])
+
+    observed_lens = []
+    # Ramp through ladder: 3 -> 5 -> 7 -> 11 -> 15 on consecutive full accepts
+    for step in range(5):
+        if step > 0:
+            copier.extend(list(copier._ids), prefixes[step])
+        drafts = copier.propose(15)
+        observed_lens.append(len(drafts))
+        assert drafts == cont[: len(drafts)]
+        copier.observe(len(drafts), len(drafts))
+
+    assert observed_lens == [3, 5, 7, 11, 15]
+
+    # Miss decays budget (15 -> 11), resets streak to 0
+    copier.extend(list(copier._ids), prefixes[5])
+    d = copier.propose(15)
+    assert len(d) == 15
+    copier.observe(0, len(d))  # misses = 1, budget = 11, streak = 0
+    assert copier._repo_draft_budget == 11
+    assert copier._repo_streak == 0
+
+    # Rebuild on a fresh short turn to verify short-turn reset returns cap to start_draft_tokens=3,
+    # then observe two more consecutive misses to trigger repo-only cooldown.
+    copier_short = ContextCopy(
+        wide_window=True,
+        repo_table=table,
+        skip_initial_repo_ingest=True,
+        adaptive_repo_draft=True,
+    )
+    copier_short.extend(prefixes[6][:-1], [prefixes[6][-1]])
+    d_short = copier_short.propose(15)
+    assert len(d_short) == 3
+
+    for miss_idx in range(6, 8):
+        copier.extend(list(copier._ids), prefixes[miss_idx])
+        d = copier.propose(15)
+        assert len(d) <= 7
+        copier.observe(0, len(d))
+
+    # After 3rd miss in a row, repo_quiet cooldown is armed (6 cycles)
+    assert copier._repo_quiet == 6
+    copier.extend(list(copier._ids), prefixes[8])
+    assert copier.propose(15) == []
+
+    # Intra-request context_copy STILL works during repo cooldown!
+    repeated = list(range(50, 70))
+    copier.extend(list(copier._ids), repeated + [999] + repeated[:14])
+    intra = copier.propose(15)
+    assert intra[:3] == [64, 65, 66]
+    assert copier.last_source == "context"
+
+
+def test_ingest_dedup_text_and_prompt_incremental_prefix(tmp_path: Path):
+    clock = _FakeClock()
+    cfg = RepoNgramConfig(
+        min_n=3,
+        max_n=8,
+        max_continuation=15,
+        persist=False,
+        cache_dir=tmp_path,
+    )
+    table = RepoNgramTable("repo-dedup", "vk1", config=cfg, clock=clock)
+
+    encode_calls = []
+
+    def fake_encode(text: str, add_special_tokens: bool = False):
+        encode_calls.append(text)
+        return [10 + i for i in range(12)]
+
+    snippet = "def helper_value():\n    return 42\n"
+    added_first = table.ingest_dedup_text(snippet, fake_encode, weight=2)
+    added_second = table.ingest_dedup_text(snippet, fake_encode, weight=2)
+    assert added_first > 0
+    assert added_second == 0
+    assert len(encode_calls) == 1
+    assert table._buckets[(10, 11, 12)][0].occurrences == 2
+
+    # Incremental prompt ingestion should only index new chunks on shared prefix
+    base_prompt = list(range(1000, 1600))
+    first_prompt_added = table.ingest_prompt_incremental(base_prompt, chunk_size=256)
+    assert first_prompt_added > 0
+    occ_before = table._buckets[(1000, 1001, 1002)][0].occurrences
+
+    extended_prompt = base_prompt + list(range(2000, 2300))
+    second_prompt_added = table.ingest_prompt_incremental(
+        extended_prompt, chunk_size=256
+    )
+    assert second_prompt_added > 0
+    occ_after = table._buckets[(1000, 1001, 1002)][0].occurrences
+    assert occ_after == occ_before
+
+
+def test_api_adaptive_fields_and_scheduler_ast_dedup(tmp_path: Path):
+    from omlx.api.openai_models import ChatCompletionRequest, CompletionRequest
+    from omlx.request import SamplingParams
+    from omlx.scheduler import Scheduler
+    from omlx.server import _repo_ngram_kwargs
+    from omlx.patches.mlx_lm_mtp import repo_ngram
+
+    chat_req = ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": "hi"}],
+        ngram_repo_id="repo-api-adaptive",
+        ngram_adaptive_draft=False,
+        ngram_start_draft_tokens=5,
+        ast_draft_texts=["def repeated_ast_helper_symbol(): return 99"],
+    )
+    comp_req = CompletionRequest(
+        model="test-model",
+        prompt="hi",
+        ngram_repo_id="repo-api-adaptive",
+        ngram_adaptive_draft=True,
+        ngram_start_draft_tokens=4,
+    )
+    assert chat_req.ngram_adaptive_draft is False
+    assert chat_req.ngram_start_draft_tokens == 5
+    assert comp_req.ngram_adaptive_draft is True
+    assert comp_req.ngram_start_draft_tokens == 4
+
+    extracted = _repo_ngram_kwargs(chat_req)
+    assert extracted["ngram_adaptive_draft"] is False
+    assert extracted["ngram_start_draft_tokens"] == 5
+
+    class _FakeTok:
+        def __init__(self):
+            self.encoded_texts: list[str] = []
+
+        def encode(self, text: str, add_special_tokens: bool = False):
+            self.encoded_texts.append(text)
+            return [301, 302, 303, 304, 305, 306, 307, 308]
+
+    tok = _FakeTok()
+    sched = SimpleNamespace(
+        model=SimpleNamespace(),
+        tokenizer=tok,
+        config=SimpleNamespace(model_path=str(tmp_path)),
+    )
+    params = SamplingParams(
+        ngram_repo_id="repo-sched-dedup",
+        ngram_persist=False,
+        ngram_adaptive_draft=False,
+        ngram_start_draft_tokens=5,
+        ast_draft_texts=["def repeated_ast_helper_symbol(): return 99"],
+    )
+    req1 = SimpleNamespace(prompt_token_ids=[1, 2, 3, 4, 5, 6], sampling_params=params)
+    req2 = SimpleNamespace(prompt_token_ids=[1, 2, 3, 4, 5, 6], sampling_params=params)
+
+    try:
+        Scheduler._bind_repo_ngram_uid(sched, req1, 91)
+        Scheduler._bind_repo_ngram_uid(sched, req2, 92)
+        bound = repo_ngram.get_uid_table(sched.model, 92)
+        assert bound is not None
+        assert bound.config.adaptive_draft is False
+        assert bound.config.start_draft_tokens == 5
+        # ast_draft_texts was identical across req1 and req2 -> encoded once only
+        assert (
+            tok.encoded_texts.count("def repeated_ast_helper_symbol(): return 99")
+            == 1
+        )
+        bucket = bound._buckets[(301, 302, 303)]
+        assert bucket[0].occurrences == 2
+    finally:
+        repo_ngram.release_uid(sched.model, 91)
+        repo_ngram.release_uid(sched.model, 92)
+
+
+def test_adaptive_repo_ngram_block_drafter_gating_and_wide_ramp(tmp_path: Path):
+    from omlx.patches.mlx_lm_mtp.context_copy import ContextCopy
+
+    clock = _FakeClock()
+    cfg = RepoNgramConfig(
+        min_n=3,
+        max_n=8,
+        min_n_short=5,
+        max_continuation=15,
+        narrow_copy=7,
+        persist=False,
+        adaptive_draft=True,
+        start_draft_tokens=3,
+        cache_dir=tmp_path,
+    )
+    table = RepoNgramTable("repo-dflash-block", "vk1", config=cfg, clock=clock)
+
+    short_prefix = [10, 11, 12, 13, 14, 15]
+    short_cont = [201, 202, 203, 204]  # len=4 < min_block=7
+    table.ingest(short_prefix + short_cont)
+
+    long_cont = list(range(500, 520))
+    long_prefixes = [[20 + s * 10 + i for i in range(6)] for s in range(6)]
+    for p in long_prefixes:
+        table.ingest(p + long_cont)
+
+    copier = ContextCopy(
+        wide_window=True,
+        repo_table=table,
+        skip_initial_repo_ingest=True,
+        adaptive_repo_draft=True,
+    )
+    # Seed intra-request _wide=True beforehand to ensure repo outcomes never overwrite it.
+    copier._wide = True
+    copier.extend([900, 901, 902, 903], long_prefixes[0])
+
+    # (a) Tier 0 short/early turn with min_block=7 returns [] with zero table lookups
+    assert copier.propose(7, wide_limit=64, min_block=7) == []
+    assert table.total_lookups == 0
+
+    # Advance generated tokens past 24 so Tier 1 unlocks for block drafter
+    copier.extend(list(copier._ids), list(range(800, 820)))
+    assert copier._generated_tokens >= 24
+
+    # (b) Match whose continuation length is < min_block (4 < 7) is skipped with 0 proposals
+    copier.extend(list(copier._ids), short_prefix)
+    assert copier.propose(7, wide_limit=64, min_block=7) == []
+    assert table.analytics()["by_order"][6]["proposals"] == 0
+
+    # (c) Progressive ramp 7 -> 11 -> 15 on consecutive full accepts
+    observed = []
+    for step in range(3):
+        copier.extend(list(copier._ids), long_prefixes[step])
+        drafts = copier.propose(7, wide_limit=64, min_block=7)
+        observed.append(len(drafts))
+        assert drafts == long_cont[: len(drafts)]
+        assert copier.last_source == "repo"
+        copier.observe(len(drafts), len(drafts))
+    assert observed == [7, 11, 15]
+    assert copier._wide is True
+
+    # (d) 2 weak cycles (< 60% accept) trigger repo cooldown _repo_quiet=10 without clobbering _wide
+    for step in range(3, 5):
+        copier.extend(list(copier._ids), long_prefixes[step])
+        drafts = copier.propose(7, wide_limit=64, min_block=7)
+        assert len(drafts) >= 7
+        copier.observe(1, len(drafts))  # < 60%
+        assert copier._wide is True
+
+    assert copier._repo_quiet == 10
+    copier.extend(list(copier._ids), long_prefixes[5])
+    assert copier.propose(7, wide_limit=64, min_block=7) == []

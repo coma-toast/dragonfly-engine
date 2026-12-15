@@ -137,6 +137,8 @@ class SamplingParams:
     ngram_base_ttl_s: float = 1800.0
     ngram_max_ttl_s: float = 86400.0
     ngram_persist: bool = True
+    ngram_adaptive_draft: bool = True
+    ngram_start_draft_tokens: int = 3
     ast_draft_texts: Optional[List[str]] = None
     presence_penalty: float = 0.0
     frequency_penalty: float = 0.0
