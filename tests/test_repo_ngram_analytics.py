@@ -401,3 +401,105 @@ def test_cli_report_and_json_output(tmp_path: Path, capsys):
     assert "TTL health:" in out_txt
     assert "Repo 'repo-cli'" in out_txt
     assert format_analytics_report(out_json)
+
+
+def test_rich_performance_adaptive_verdict_and_top_text_decoding(tmp_path: Path):
+    clock = _FakeClock(start=5000.0)
+    cfg = RepoNgramConfig(min_n=3, max_n=8, persist=True, cache_dir=tmp_path)
+    mgr = RepoNgramManager(clock=clock)
+    tok = SimpleNamespace(
+        name_or_path="mock-model",
+        vocab_size=32000,
+        encode=lambda s, **_kw: [ord(c) for c in s[:12]],
+        decode=lambda ids, **_kw: "".join(f"t{i} " for i in ids).strip(),
+    )
+    vocab_key = repo_ngram.compute_vocab_key(tok, "mock-model")
+    table = mgr.get_or_create("large-codebase", vocab_key, config=cfg)
+
+    prompt_seq = list(range(100, 620))
+    ing_stats: dict[str, int] = {}
+    table.ingest_prompt_incremental(prompt_seq, chunk_size=256, stats_out=ing_stats)
+    # Re-ingest same prompt chunks to verify dedup hit tracking.
+    table.ingest_prompt_incremental(prompt_seq, chunk_size=256, stats_out=ing_stats)
+    assert ing_stats["prompt_chunks_new"] == 4
+    assert ing_stats["prompt_chunks_deduped"] == 2
+
+    table.ingest_dedup_text("def handleEngineStats():", tok.encode, stats_out=ing_stats)
+    table.ingest_dedup_text("def handleEngineStats():", tok.encode, stats_out=ing_stats)
+    assert ing_stats["ast_drafts_new"] == 1
+    assert ing_stats["ast_drafts_deduped"] == 1
+
+    model = SimpleNamespace(_omlx_mtp_commit_align=0)
+    repo_ngram.bind_uid(model, 42, table)
+    repo_ngram.record_uid_ingest(
+        model,
+        42,
+        ingest_ms=4.5,
+        prompt_chunks_new=ing_stats["prompt_chunks_new"],
+        prompt_chunks_deduped=ing_stats["prompt_chunks_deduped"],
+        ast_drafts_new=ing_stats["ast_drafts_new"],
+        ast_drafts_deduped=ing_stats["ast_drafts_deduped"],
+        adaptive_draft=True,
+    )
+    repo_ngram.record_uid_adaptive_event(model, 42, short_skip=True, cooldown_skip=False)
+    repo_ngram.record_uid_adaptive_event(model, 42, budget=11, streak=3)
+    for _ in range(12):
+        d, m = table.propose(prompt_seq[:8], limit=12, wide_window=True)
+        if m is not None and d:
+            table.observe_hit(m[0], m[1], accepted=6, drafted=len(d))
+            repo_ngram.record_uid_cycle(model, 42, source="repo", drafted=len(d), accepted=6, key_len=len(m[0]))
+        repo_ngram.record_uid_cycle(model, 42, source="mtp", drafted=2, accepted=1)
+
+    req_summary = repo_ngram.finalize_uid_request_stats(
+        model,
+        42,
+        completion_tokens=168,
+        prompt_tokens=520,
+        generation_duration=2.0,
+        ttft_s=0.42,
+        cached_tokens=400,
+    )
+    assert req_summary is not None
+    assert req_summary["tps"] == 84.0
+    assert req_summary["ttft_s"] == 0.42
+    assert req_summary["cached_tokens"] == 400
+    assert req_summary["ingest_ms"] == 4.5
+    assert req_summary["prompt_chunks_deduped"] == 2
+    assert req_summary["ast_drafts_deduped"] == 1
+    assert req_summary["adaptive_short_skips"] == 1
+    assert req_summary["peak_draft_budget"] == 11
+    assert req_summary["max_streak"] == 3
+    assert req_summary["delta_tok_per_cycle_vs_mtp"] == 5.0
+    assert req_summary["net_tokens_vs_mtp"] == 60.0
+
+    # Persist and reload to verify new performance & adaptive fields survive reload.
+    table.save()
+    reloaded = RepoNgramTable.load("large-codebase", vocab_key, config=cfg, clock=clock)
+    rep = reloaded.analytics(top_k=5)
+    assert rep["performance"]["avg_tps"] == 84.0
+    assert rep["performance"]["avg_ttft_s"] == 0.42
+    assert rep["performance"]["prompt_chunk_dedup_rate"] > 0
+    assert rep["performance"]["ast_draft_dedup_rate"] == 0.5
+    assert rep["adaptive"]["short_turn_skips"] == 1
+    assert rep["adaptive"]["max_budget_reached"] == 11
+    assert rep["adaptive"]["max_streak_reached"] == 3
+    assert rep["comparison"]["verdict"] == "helping"
+    assert rep["comparison"]["delta_tok_per_cycle_vs_mtp"] == 5.0
+
+    # Verify /admin/api/ngram/stats decodes top_entries text and populates totals.recent_requests.
+    app = FastAPI()
+    app.include_router(admin_router)
+    app.dependency_overrides[require_admin] = lambda: True
+    fake_pool = SimpleNamespace(_entries={"mock-model": SimpleNamespace(engine=SimpleNamespace(tokenizer=tok))})
+    with (
+        patch.object(repo_ngram, "get_repo_ngram_manager", return_value=mgr),
+        patch.object(repo_ngram, "DEFAULT_CACHE_DIR", tmp_path),
+        patch("omlx.admin.routes._get_engine_pool", return_value=fake_pool),
+        TestClient(app) as client,
+    ):
+        stats = client.get("/admin/api/ngram/stats?top_k=5&include_recent=true").json()
+        assert len(stats["totals"]["recent_requests"]) == 1
+        assert len(stats["totals"]["top_entries"]) >= 1
+        assert stats["totals"]["top_entries"][0]["key_text"].startswith("t")
+        assert stats["repos"][0]["top_entries"][0]["key_text"].startswith("t")
+    repo_ngram.release_model(model)

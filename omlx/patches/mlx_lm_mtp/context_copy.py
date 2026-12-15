@@ -82,6 +82,7 @@ class ContextCopy:
         self._last_source: Optional[str] = None
         self._last_repo_match: Optional[tuple] = None
         self._last_min_block: Optional[int] = None
+        self._last_adaptive_event: Optional[str] = None
         self._ids: List[int] = []
         self._sorted_keys = np.zeros(0, dtype=np.int64)
         self._sorted_ends = np.zeros(0, dtype=np.int64)
@@ -102,6 +103,8 @@ class ContextCopy:
         )
         self._start_draft_tokens = max(_MIN_COPY, min(MAX_COPY, start_budget))
         self._repo_draft_budget = self._start_draft_tokens
+        self._peak_repo_budget = self._start_draft_tokens if repo_table is not None else 0
+        self._max_repo_streak = 0
 
     @property
     def wide_window(self) -> bool:
@@ -116,6 +119,18 @@ class ContextCopy:
         if self._last_source == "repo" and self._last_repo_match is not None:
             return len(self._last_repo_match[0])
         return None
+
+    @property
+    def last_adaptive_event(self) -> Optional[str]:
+        return self._last_adaptive_event
+
+    @property
+    def peak_repo_budget(self) -> int:
+        return self._peak_repo_budget
+
+    @property
+    def max_repo_streak(self) -> int:
+        return self._max_repo_streak
 
     def _rebuild(self, history: Sequence[int]) -> None:
         if self._prompt_tokens == 0 and history:
@@ -250,6 +265,7 @@ class ContextCopy:
         self._last_source = None
         self._last_repo_match = None
         self._last_min_block = None
+        self._last_adaptive_event = None
         if self._quiet:
             self._quiet -= 1
             return []
@@ -297,9 +313,11 @@ class ContextCopy:
             if self._adaptive_repo_draft:
                 if self._repo_quiet > 0:
                     self._repo_quiet -= 1
+                    self._last_adaptive_event = "cooldown_skip"
                     return []
                 params = self._repo_adaptive_params(min_block=min_block)
                 if params is None:
+                    self._last_adaptive_event = "short_skip"
                     return []
                 (
                     max_draft,
@@ -411,9 +429,14 @@ class ContextCopy:
                         if self._repo_misses >= 3:
                             self._repo_misses = 0
                             self._repo_quiet = 6
+                if self._repo_draft_budget > self._peak_repo_budget:
+                    self._peak_repo_budget = self._repo_draft_budget
+                if self._repo_streak > self._max_repo_streak:
+                    self._max_repo_streak = self._repo_streak
         self._last_source = None
         self._last_repo_match = None
         self._last_min_block = None
+        self._last_adaptive_event = None
 
         if last_source == "repo" and self._adaptive_repo_draft:
             return

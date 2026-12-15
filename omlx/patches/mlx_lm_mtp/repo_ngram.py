@@ -251,9 +251,22 @@ class RepoNgramTable:
         self.total_mtp_head_drafted = 0
         self.total_mtp_head_accepted = 0
         self._by_order: Dict[int, Dict[str, int]] = {}
-        self._recent_requests: deque[Dict[str, Any]] = deque(maxlen=50)
+        self._recent_requests: deque[Dict[str, Any]] = deque(maxlen=200)
         self._seen_text_hashes: OrderedDict[str, None] = OrderedDict()
         self._seen_chunk_hashes: OrderedDict[bytes, None] = OrderedDict()
+        self.total_generation_duration_s = 0.0
+        self.total_ttft_s = 0.0
+        self.ttft_samples = 0
+        self.total_ingest_ms = 0.0
+        self.ingest_samples = 0
+        self.total_prompt_chunks = 0
+        self.deduped_prompt_chunks = 0
+        self.total_ast_drafts = 0
+        self.deduped_ast_drafts = 0
+        self.adaptive_short_skips = 0
+        self.adaptive_cooldown_skips = 0
+        self.max_budget_reached = 0
+        self.max_streak_reached = 0
 
     @staticmethod
     def _new_order_counters() -> Dict[str, int]:
@@ -443,14 +456,19 @@ class RepoNgramTable:
         encode_fn: Callable[..., Any],
         *,
         weight: int = 2,
+        stats_out: Optional[Dict[str, int]] = None,
     ) -> int:
         """Encode and ingest ``snippet`` at most once per unique SHA-256 content hash."""
         if not isinstance(snippet, str) or not snippet:
             return 0
         digest = hashlib.sha256(snippet.encode("utf-8", "replace")).hexdigest()
         with self._lock:
+            self.total_ast_drafts += 1
             if digest in self._seen_text_hashes:
                 self._seen_text_hashes.move_to_end(digest)
+                self.deduped_ast_drafts += 1
+                if stats_out is not None:
+                    stats_out["ast_drafts_deduped"] = stats_out.get("ast_drafts_deduped", 0) + 1
                 return 0
         try:
             ids = encode_fn(snippet, add_special_tokens=False)
@@ -469,6 +487,8 @@ class RepoNgramTable:
             self._seen_text_hashes.move_to_end(digest)
             while len(self._seen_text_hashes) > 512:
                 self._seen_text_hashes.popitem(last=False)
+        if stats_out is not None:
+            stats_out["ast_drafts_new"] = stats_out.get("ast_drafts_new", 0) + 1
         return added
 
     def ingest_prompt_incremental(
@@ -477,6 +497,7 @@ class RepoNgramTable:
         *,
         chunk_size: int = 256,
         max_new_tokens: int = 4096,
+        stats_out: Optional[Dict[str, int]] = None,
     ) -> int:
         """Index only previously unseen chunks of ``prompt_ids`` to keep multi-turn TTFT flat."""
         cfg = self.config
@@ -485,6 +506,8 @@ class RepoNgramTable:
             return 0
         cs = max(32, int(chunk_size))
         total_added = 0
+        chunks_new = 0
+        chunks_deduped = 0
         pending_tokens: List[int] = []
 
         def _flush_pending() -> None:
@@ -510,6 +533,7 @@ class RepoNgramTable:
                     if seen:
                         self._seen_chunk_hashes.move_to_end(chunk_digest)
                 if seen:
+                    chunks_deduped += 1
                     _flush_pending()
                     continue
                 with self._lock:
@@ -517,12 +541,21 @@ class RepoNgramTable:
                     self._seen_chunk_hashes.move_to_end(chunk_digest)
                     while len(self._seen_chunk_hashes) > 2048:
                         self._seen_chunk_hashes.popitem(last=False)
+                chunks_new += 1
+            elif end > start:
+                chunks_new += 1
             if not pending_tokens and start > 0:
                 overlap_start = max(0, start - cfg.max_n)
                 pending_tokens.extend(int(t) for t in prompt_ids[overlap_start:start])
             pending_tokens.extend(int(t) for t in prompt_ids[start:end])
 
         _flush_pending()
+        with self._lock:
+            self.total_prompt_chunks += chunks_new + chunks_deduped
+            self.deduped_prompt_chunks += chunks_deduped
+        if stats_out is not None:
+            stats_out["prompt_chunks_new"] = stats_out.get("prompt_chunks_new", 0) + chunks_new
+            stats_out["prompt_chunks_deduped"] = stats_out.get("prompt_chunks_deduped", 0) + chunks_deduped
         return total_added
 
     def ingest_stream_append(
@@ -843,6 +876,19 @@ class RepoNgramTable:
                     "total_mtp_head_cycles": self.total_mtp_head_cycles,
                     "total_mtp_head_drafted": self.total_mtp_head_drafted,
                     "total_mtp_head_accepted": self.total_mtp_head_accepted,
+                    "total_generation_duration_s": round(self.total_generation_duration_s, 6),
+                    "total_ttft_s": round(self.total_ttft_s, 6),
+                    "ttft_samples": self.ttft_samples,
+                    "total_ingest_ms": round(self.total_ingest_ms, 4),
+                    "ingest_samples": self.ingest_samples,
+                    "total_prompt_chunks": self.total_prompt_chunks,
+                    "deduped_prompt_chunks": self.deduped_prompt_chunks,
+                    "total_ast_drafts": self.total_ast_drafts,
+                    "deduped_ast_drafts": self.deduped_ast_drafts,
+                    "adaptive_short_skips": self.adaptive_short_skips,
+                    "adaptive_cooldown_skips": self.adaptive_cooldown_skips,
+                    "max_budget_reached": self.max_budget_reached,
+                    "max_streak_reached": self.max_streak_reached,
                     "by_order": {str(k): dict(v) for k, v in self._by_order.items()},
                     "recent_requests": list(self._recent_requests),
                 },
@@ -962,6 +1008,16 @@ class RepoNgramTable:
                     "total_mtp_head_cycles",
                     "total_mtp_head_drafted",
                     "total_mtp_head_accepted",
+                    "ttft_samples",
+                    "ingest_samples",
+                    "total_prompt_chunks",
+                    "deduped_prompt_chunks",
+                    "total_ast_drafts",
+                    "deduped_ast_drafts",
+                    "adaptive_short_skips",
+                    "adaptive_cooldown_skips",
+                    "max_budget_reached",
+                    "max_streak_reached",
                 )
                 for field_name in int_fields:
                     if field_name in raw_analytics:
@@ -969,6 +1025,17 @@ class RepoNgramTable:
                             table,
                             field_name,
                             max(0, int(raw_analytics[field_name])),
+                        )
+                for float_field in (
+                    "total_generation_duration_s",
+                    "total_ttft_s",
+                    "total_ingest_ms",
+                ):
+                    if float_field in raw_analytics:
+                        setattr(
+                            table,
+                            float_field,
+                            max(0.0, float(raw_analytics[float_field])),
                         )
                 if "expired_pruned" in raw_analytics:
                     table.expired_pruned += max(
@@ -986,7 +1053,7 @@ class RepoNgramTable:
                                 ob[stat_name] = max(0, int(counters[stat_name]))
                 raw_recent = raw_analytics.get("recent_requests")
                 if isinstance(raw_recent, list):
-                    for item in raw_recent[-50:]:
+                    for item in raw_recent[-200:]:
                         if isinstance(item, dict):
                             table._recent_requests.append(dict(item))
 
@@ -1002,6 +1069,7 @@ class RepoNgramTable:
         now = self._clock()
         entry = dict(summary)
         entry.setdefault("timestamp", now)
+        entry.setdefault("repo_id", self.repo_id)
         with self._lock:
             self.requests_served += 1
             self.total_completion_tokens += max(
@@ -1024,6 +1092,38 @@ class RepoNgramTable:
             )
             self.total_mtp_head_accepted += max(
                 0, int(entry.get("mtp_head_accepted", 0) or 0)
+            )
+            gen_dur = max(0.0, float(entry.get("generation_duration", 0.0) or 0.0))
+            if gen_dur > 0.0:
+                self.total_generation_duration_s += gen_dur
+            ttft_s = max(0.0, float(entry.get("ttft_s", 0.0) or 0.0))
+            if ttft_s > 0.0:
+                self.total_ttft_s += ttft_s
+                self.ttft_samples += 1
+            ingest_ms = max(0.0, float(entry.get("ingest_ms", 0.0) or 0.0))
+            has_ingest_activity = (
+                ingest_ms > 0.0
+                or int(entry.get("prompt_chunks_new", 0) or 0) > 0
+                or int(entry.get("prompt_chunks_deduped", 0) or 0) > 0
+                or int(entry.get("ast_drafts_new", 0) or 0) > 0
+                or int(entry.get("ast_drafts_deduped", 0) or 0) > 0
+            )
+            if has_ingest_activity:
+                self.total_ingest_ms += ingest_ms
+                self.ingest_samples += 1
+            self.adaptive_short_skips += max(
+                0, int(entry.get("adaptive_short_skips", 0) or 0)
+            )
+            self.adaptive_cooldown_skips += max(
+                0, int(entry.get("adaptive_cooldown_skips", 0) or 0)
+            )
+            self.max_budget_reached = max(
+                self.max_budget_reached,
+                max(0, int(entry.get("peak_draft_budget", 0) or 0)),
+            )
+            self.max_streak_reached = max(
+                self.max_streak_reached,
+                max(0, int(entry.get("max_streak", 0) or 0)),
             )
             self._recent_requests.append(entry)
             self._dirty = True
@@ -1183,6 +1283,60 @@ class RepoNgramTable:
                 else 0.0
             )
 
+            performance = {
+                "avg_tps": (
+                    round(self.total_completion_tokens / self.total_generation_duration_s, 2)
+                    if self.total_generation_duration_s > 0.0 and self.total_completion_tokens > 0
+                    else 0.0
+                ),
+                "avg_ttft_s": (
+                    round(self.total_ttft_s / self.ttft_samples, 3)
+                    if self.ttft_samples > 0
+                    else 0.0
+                ),
+                "avg_ingest_ms": (
+                    round(self.total_ingest_ms / self.ingest_samples, 2)
+                    if self.ingest_samples > 0
+                    else 0.0
+                ),
+                "total_generation_duration_s": round(self.total_generation_duration_s, 3),
+                "total_prompt_chunks": self.total_prompt_chunks,
+                "deduped_prompt_chunks": self.deduped_prompt_chunks,
+                "prompt_chunk_dedup_rate": (
+                    round(self.deduped_prompt_chunks / self.total_prompt_chunks, 4)
+                    if self.total_prompt_chunks > 0
+                    else 0.0
+                ),
+                "total_ast_drafts": self.total_ast_drafts,
+                "deduped_ast_drafts": self.deduped_ast_drafts,
+                "ast_draft_dedup_rate": (
+                    round(self.deduped_ast_drafts / self.total_ast_drafts, 4)
+                    if self.total_ast_drafts > 0
+                    else 0.0
+                ),
+                "ttft_samples": self.ttft_samples,
+                "ingest_samples": self.ingest_samples,
+                "total_ttft_s": round(self.total_ttft_s, 6),
+                "total_ingest_ms": round(self.total_ingest_ms, 4),
+            }
+            adaptive = {
+                "short_turn_skips": self.adaptive_short_skips,
+                "cooldown_skips": self.adaptive_cooldown_skips,
+                "max_budget_reached": self.max_budget_reached,
+                "max_streak_reached": self.max_streak_reached,
+            }
+            comparison = _build_comparison_block(
+                repo_cycles=verify_cycles,
+                repo_drafted=self.total_proposed_tokens,
+                repo_accepted=self.total_accepted_tokens,
+                context_cycles=self.total_context_copy_cycles,
+                context_drafted=self.total_context_copy_drafted,
+                context_accepted=self.total_context_copy_accepted,
+                mtp_cycles=self.total_mtp_head_cycles,
+                mtp_drafted=self.total_mtp_head_drafted,
+                mtp_accepted=self.total_mtp_head_accepted,
+            )
+
             report: Dict[str, Any] = {
                 "repo_id": self.repo_id,
                 "vocab_key": self.vocab_key,
@@ -1209,14 +1363,9 @@ class RepoNgramTable:
                 "avg_draft_length": round(avg_draft_length, 2),
                 "avg_accepted_length": round(avg_accepted_length, 2),
                 "repo_ngram_token_share": round(token_share, 4),
-                "comparison": {
-                    "repo_ngram_cycles": verify_cycles,
-                    "repo_ngram_accepted": self.total_accepted_tokens,
-                    "context_copy_cycles": self.total_context_copy_cycles,
-                    "context_copy_accepted": self.total_context_copy_accepted,
-                    "mtp_head_cycles": self.total_mtp_head_cycles,
-                    "mtp_head_accepted": self.total_mtp_head_accepted,
-                },
+                "performance": performance,
+                "adaptive": adaptive,
+                "comparison": comparison,
                 "by_order": by_order,
                 "ttl_health": self._ttl_health_locked(now),
                 "top_entries": self._top_entries_locked(top_k, now) if top_k > 0 else [],
@@ -1251,6 +1400,19 @@ class RepoNgramTable:
             self.total_mtp_head_cycles = 0
             self.total_mtp_head_drafted = 0
             self.total_mtp_head_accepted = 0
+            self.total_generation_duration_s = 0.0
+            self.total_ttft_s = 0.0
+            self.ttft_samples = 0
+            self.total_ingest_ms = 0.0
+            self.ingest_samples = 0
+            self.total_prompt_chunks = 0
+            self.deduped_prompt_chunks = 0
+            self.total_ast_drafts = 0
+            self.deduped_ast_drafts = 0
+            self.adaptive_short_skips = 0
+            self.adaptive_cooldown_skips = 0
+            self.max_budget_reached = 0
+            self.max_streak_reached = 0
             self._by_order.clear()
             self._recent_requests.clear()
             if clear_entries:
@@ -1300,6 +1462,56 @@ class RepoNgramTable:
             }
 
 
+def _build_comparison_block(
+    *,
+    repo_cycles: int,
+    repo_drafted: int,
+    repo_accepted: int,
+    context_cycles: int,
+    context_drafted: int,
+    context_accepted: int,
+    mtp_cycles: int,
+    mtp_drafted: int,
+    mtp_accepted: int,
+) -> Dict[str, Any]:
+    """Compute per-drafter rates and an honest speedup/overhead verdict vs MTP."""
+    repo_avg = (repo_accepted / repo_cycles) if repo_cycles > 0 else 0.0
+    context_avg = (context_accepted / context_cycles) if context_cycles > 0 else 0.0
+    mtp_avg = (mtp_accepted / mtp_cycles) if mtp_cycles > 0 else 0.0
+    comparable = repo_cycles > 0 and mtp_cycles > 0
+    delta = round(repo_avg - mtp_avg, 3) if comparable else 0.0
+    net_tokens = round(repo_accepted - repo_cycles * mtp_avg, 1) if comparable else 0.0
+    if repo_cycles >= 10 and mtp_cycles >= 10:
+        if delta >= 0.15:
+            verdict = "helping"
+        elif delta <= -0.15:
+            verdict = "overhead"
+        else:
+            verdict = "neutral"
+    else:
+        verdict = "warming_up"
+    return {
+        "repo_ngram_cycles": repo_cycles,
+        "repo_ngram_drafted": repo_drafted,
+        "repo_ngram_accepted": repo_accepted,
+        "repo_ngram_accept_rate": round(repo_accepted / repo_drafted, 4) if repo_drafted > 0 else 0.0,
+        "repo_ngram_avg_per_cycle": round(repo_avg, 2),
+        "context_copy_cycles": context_cycles,
+        "context_copy_drafted": context_drafted,
+        "context_copy_accepted": context_accepted,
+        "context_copy_accept_rate": round(context_accepted / context_drafted, 4) if context_drafted > 0 else 0.0,
+        "context_copy_avg_per_cycle": round(context_avg, 2),
+        "mtp_head_cycles": mtp_cycles,
+        "mtp_head_drafted": mtp_drafted,
+        "mtp_head_accepted": mtp_accepted,
+        "mtp_head_accept_rate": round(mtp_accepted / mtp_drafted, 4) if mtp_drafted > 0 else 0.0,
+        "mtp_head_avg_per_cycle": round(mtp_avg, 2),
+        "delta_tok_per_cycle_vs_mtp": delta,
+        "net_tokens_vs_mtp": net_tokens,
+        "verdict": verdict,
+    }
+
+
 def _aggregate_repo_reports(reports: List[Dict[str, Any]]) -> Dict[str, Any]:
     reports_sorted = sorted(
         reports,
@@ -1335,12 +1547,34 @@ def _aggregate_repo_reports(reports: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
     comp = {
         "repo_ngram_cycles": 0,
+        "repo_ngram_drafted": 0,
         "repo_ngram_accepted": 0,
         "context_copy_cycles": 0,
+        "context_copy_drafted": 0,
         "context_copy_accepted": 0,
         "mtp_head_cycles": 0,
+        "mtp_head_drafted": 0,
         "mtp_head_accepted": 0,
     }
+    perf_acc = {
+        "total_generation_duration_s": 0.0,
+        "total_ttft_s": 0.0,
+        "ttft_samples": 0,
+        "total_ingest_ms": 0.0,
+        "ingest_samples": 0,
+        "total_prompt_chunks": 0,
+        "deduped_prompt_chunks": 0,
+        "total_ast_drafts": 0,
+        "deduped_ast_drafts": 0,
+    }
+    adapt_acc = {
+        "short_turn_skips": 0,
+        "cooldown_skips": 0,
+        "max_budget_reached": 0,
+        "max_streak_reached": 0,
+    }
+    merged_recent: List[Dict[str, Any]] = []
+    merged_top: List[Dict[str, Any]] = []
 
     for rep in reports_sorted:
         for k in (
@@ -1374,6 +1608,40 @@ def _aggregate_repo_reports(reports: List[Dict[str, Any]]) -> Dict[str, Any]:
         rep_comp = rep.get("comparison") or {}
         for ck in comp:
             comp[ck] += int(rep_comp.get(ck, 0) or 0)
+
+        rep_perf = rep.get("performance") or {}
+        for fk in ("total_generation_duration_s", "total_ttft_s", "total_ingest_ms"):
+            perf_acc[fk] += float(rep_perf.get(fk, 0.0) or 0.0)
+        for ik in (
+            "ttft_samples",
+            "ingest_samples",
+            "total_prompt_chunks",
+            "deduped_prompt_chunks",
+            "total_ast_drafts",
+            "deduped_ast_drafts",
+        ):
+            perf_acc[ik] += int(rep_perf.get(ik, 0) or 0)
+
+        rep_adapt = rep.get("adaptive") or {}
+        adapt_acc["short_turn_skips"] += int(rep_adapt.get("short_turn_skips", 0) or 0)
+        adapt_acc["cooldown_skips"] += int(rep_adapt.get("cooldown_skips", 0) or 0)
+        adapt_acc["max_budget_reached"] = max(
+            adapt_acc["max_budget_reached"],
+            int(rep_adapt.get("max_budget_reached", 0) or 0),
+        )
+        adapt_acc["max_streak_reached"] = max(
+            adapt_acc["max_streak_reached"],
+            int(rep_adapt.get("max_streak_reached", 0) or 0),
+        )
+
+        rid = rep.get("repo_id") or ""
+        vk = rep.get("vocab_key") or ""
+        for item in rep.get("recent_requests") or []:
+            if isinstance(item, dict):
+                merged_recent.append({"repo_id": rid, **item})
+        for entry in rep.get("top_entries") or []:
+            if isinstance(entry, dict):
+                merged_top.append({"repo_id": rid, "vocab_key": vk, **entry})
 
         for n_raw, oc in (rep.get("by_order") or {}).items():
             n = int(n_raw)
@@ -1432,8 +1700,49 @@ def _aggregate_repo_reports(reports: List[Dict[str, Any]]) -> Dict[str, Any]:
         if totals["live_entries"] > 0
         else 0.0
     )
-    totals["comparison"] = comp
+    gen_s = perf_acc["total_generation_duration_s"]
+    ttft_n = perf_acc["ttft_samples"]
+    ing_n = perf_acc["ingest_samples"]
+    tot_chunks = perf_acc["total_prompt_chunks"]
+    dedup_chunks = perf_acc["deduped_prompt_chunks"]
+    tot_drafts = perf_acc["total_ast_drafts"]
+    dedup_drafts = perf_acc["deduped_ast_drafts"]
+    totals["performance"] = {
+        "avg_tps": round(totals["total_completion_tokens"] / gen_s, 2) if gen_s > 0.0 and totals["total_completion_tokens"] > 0 else 0.0,
+        "avg_ttft_s": round(perf_acc["total_ttft_s"] / ttft_n, 3) if ttft_n > 0 else 0.0,
+        "avg_ingest_ms": round(perf_acc["total_ingest_ms"] / ing_n, 2) if ing_n > 0 else 0.0,
+        "total_generation_duration_s": round(gen_s, 3),
+        "total_prompt_chunks": tot_chunks,
+        "deduped_prompt_chunks": dedup_chunks,
+        "prompt_chunk_dedup_rate": round(dedup_chunks / tot_chunks, 4) if tot_chunks > 0 else 0.0,
+        "total_ast_drafts": tot_drafts,
+        "deduped_ast_drafts": dedup_drafts,
+        "ast_draft_dedup_rate": round(dedup_drafts / tot_drafts, 4) if tot_drafts > 0 else 0.0,
+    }
+    totals["adaptive"] = adapt_acc
+    totals["comparison"] = _build_comparison_block(
+        repo_cycles=comp["repo_ngram_cycles"],
+        repo_drafted=comp["repo_ngram_drafted"],
+        repo_accepted=comp["repo_ngram_accepted"],
+        context_cycles=comp["context_copy_cycles"],
+        context_drafted=comp["context_copy_drafted"],
+        context_accepted=comp["context_copy_accepted"],
+        mtp_cycles=comp["mtp_head_cycles"],
+        mtp_drafted=comp["mtp_head_drafted"],
+        mtp_accepted=comp["mtp_head_accepted"],
+    )
     totals["by_order"] = dict(sorted(merged_by_order.items()))
+    merged_recent.sort(key=lambda r: float(r.get("timestamp", 0.0) or 0.0))
+    totals["recent_requests"] = merged_recent[-200:]
+    merged_top.sort(
+        key=lambda e: (
+            int(e.get("hits", 0) or 0),
+            int(e.get("accepted_tokens", 0) or 0),
+            float(e.get("priority_score", 0.0) or 0.0),
+        ),
+        reverse=True,
+    )
+    totals["top_entries"] = merged_top[:15]
     return {"totals": totals, "repos": reports_sorted}
 
 
@@ -1588,6 +1897,18 @@ class UidRequestStats:
     mtp_head_drafted: int = 0
     mtp_head_accepted: int = 0
     by_order: Dict[int, Dict[str, int]] = field(default_factory=dict)
+    ttft_s: float = 0.0
+    cached_tokens: int = 0
+    ingest_ms: float = 0.0
+    prompt_chunks_new: int = 0
+    prompt_chunks_deduped: int = 0
+    ast_drafts_new: int = 0
+    ast_drafts_deduped: int = 0
+    adaptive_draft: bool = True
+    adaptive_short_skips: int = 0
+    adaptive_cooldown_skips: int = 0
+    peak_draft_budget: int = 0
+    max_streak: int = 0
     recorded: bool = False
 
 
@@ -1679,6 +2000,58 @@ def record_uid_cycle(
             stats.mtp_head_accepted += accepted_i
 
 
+def record_uid_ingest(
+    model: Any,
+    uid: Any,
+    *,
+    ingest_ms: float = 0.0,
+    prompt_chunks_new: int = 0,
+    prompt_chunks_deduped: int = 0,
+    ast_drafts_new: int = 0,
+    ast_drafts_deduped: int = 0,
+    adaptive_draft: bool = True,
+) -> None:
+    """Record prompt/draft ingestion timings and dedup stats for an active UID."""
+    if model is None or uid is None:
+        return
+    with _UID_LOCK:
+        stats = _UID_REQ_STATS.get((_canonical_model_id(model), uid))
+        if stats is None:
+            return
+        stats.ingest_ms = max(0.0, float(ingest_ms))
+        stats.prompt_chunks_new = max(0, int(prompt_chunks_new))
+        stats.prompt_chunks_deduped = max(0, int(prompt_chunks_deduped))
+        stats.ast_drafts_new = max(0, int(ast_drafts_new))
+        stats.ast_drafts_deduped = max(0, int(ast_drafts_deduped))
+        stats.adaptive_draft = bool(adaptive_draft)
+
+
+def record_uid_adaptive_event(
+    model: Any,
+    uid: Any,
+    *,
+    short_skip: bool = False,
+    cooldown_skip: bool = False,
+    budget: int = 0,
+    streak: int = 0,
+) -> None:
+    """Record adaptive gating skips and peak budget/streak for an active UID."""
+    if model is None or uid is None:
+        return
+    with _UID_LOCK:
+        stats = _UID_REQ_STATS.get((_canonical_model_id(model), uid))
+        if stats is None:
+            return
+        if short_skip:
+            stats.adaptive_short_skips += 1
+        if cooldown_skip:
+            stats.adaptive_cooldown_skips += 1
+        if budget > stats.peak_draft_budget:
+            stats.peak_draft_budget = int(budget)
+        if streak > stats.max_streak:
+            stats.max_streak = int(streak)
+
+
 def finalize_uid_request_stats(
     model: Any,
     uid: Any,
@@ -1686,6 +2059,8 @@ def finalize_uid_request_stats(
     completion_tokens: int = 0,
     prompt_tokens: int = 0,
     generation_duration: float = 0.0,
+    ttft_s: float = 0.0,
+    cached_tokens: int = 0,
 ) -> Optional[Dict[str, Any]]:
     """Build per-request N-gram summary and record it once into the bound table."""
     if model is None or uid is None:
@@ -1696,8 +2071,14 @@ def finalize_uid_request_stats(
         stats = _UID_REQ_STATS.get(key)
         if stats is None:
             return None
+        if ttft_s > 0.0:
+            stats.ttft_s = float(ttft_s)
+        if cached_tokens > 0:
+            stats.cached_tokens = int(cached_tokens)
         comp_i = max(0, int(completion_tokens))
         prompt_i = max(0, int(prompt_tokens))
+        gen_dur = max(0.0, float(generation_duration))
+        tps = (comp_i / gen_dur) if gen_dur > 0.0 and comp_i > 0 else 0.0
         accept_rate = (
             stats.repo_ngram_accepted / stats.repo_ngram_drafted
             if stats.repo_ngram_drafted > 0
@@ -1707,13 +2088,48 @@ def finalize_uid_request_stats(
             min(1.0, stats.repo_ngram_accepted / comp_i) if comp_i > 0 else 0.0
         )
         tok_per_cycle = comp_i / stats.cycles if stats.cycles > 0 and comp_i > 0 else 0.0
+        repo_avg = (
+            stats.repo_ngram_accepted / stats.repo_ngram_cycles
+            if stats.repo_ngram_cycles > 0
+            else 0.0
+        )
+        context_avg = (
+            stats.context_copy_accepted / stats.context_copy_cycles
+            if stats.context_copy_cycles > 0
+            else 0.0
+        )
+        mtp_avg = (
+            stats.mtp_head_accepted / stats.mtp_head_cycles
+            if stats.mtp_head_cycles > 0
+            else 0.0
+        )
+        comparable = stats.repo_ngram_cycles > 0 and stats.mtp_head_cycles > 0
+        delta_vs_mtp = round(repo_avg - mtp_avg, 3) if comparable else 0.0
+        net_tokens_vs_mtp = (
+            round(stats.repo_ngram_accepted - stats.repo_ngram_cycles * mtp_avg, 1)
+            if comparable
+            else 0.0
+        )
         summary: Dict[str, Any] = {
             "repo_id": stats.repo_id,
             "vocab_key": stats.vocab_key,
             "cycles": stats.cycles,
             "completion_tokens": comp_i,
             "prompt_tokens": prompt_i,
-            "generation_duration": round(max(0.0, float(generation_duration)), 4),
+            "cached_tokens": max(0, int(stats.cached_tokens)),
+            "generation_duration": round(gen_dur, 4),
+            "ttft_s": round(max(0.0, float(stats.ttft_s)), 4),
+            "tps": round(tps, 2),
+            "ingest_ms": round(stats.ingest_ms, 2),
+            "prompt_chunks_new": stats.prompt_chunks_new,
+            "prompt_chunks_deduped": stats.prompt_chunks_deduped,
+            "ast_drafts_new": stats.ast_drafts_new,
+            "ast_drafts_deduped": stats.ast_drafts_deduped,
+            "adaptive_draft": stats.adaptive_draft,
+            "adaptive_short_skips": stats.adaptive_short_skips,
+            "adaptive_cooldown_skips": stats.adaptive_cooldown_skips,
+            "peak_draft_budget": stats.peak_draft_budget,
+            "max_streak": stats.max_streak,
             "tok_per_cycle": round(tok_per_cycle, 2),
             "repo_ngram_cycles": stats.repo_ngram_cycles,
             "repo_ngram_drafted": stats.repo_ngram_drafted,
@@ -1721,12 +2137,17 @@ def finalize_uid_request_stats(
             "repo_ngram_full_accepts": stats.repo_ngram_full_accepts,
             "repo_ngram_accept_rate": round(accept_rate, 4),
             "repo_ngram_token_share": round(token_share, 4),
+            "repo_ngram_avg_per_cycle": round(repo_avg, 2),
             "context_copy_cycles": stats.context_copy_cycles,
             "context_copy_drafted": stats.context_copy_drafted,
             "context_copy_accepted": stats.context_copy_accepted,
+            "context_copy_avg_per_cycle": round(context_avg, 2),
             "mtp_head_cycles": stats.mtp_head_cycles,
             "mtp_head_drafted": stats.mtp_head_drafted,
             "mtp_head_accepted": stats.mtp_head_accepted,
+            "mtp_head_avg_per_cycle": round(mtp_avg, 2),
+            "delta_tok_per_cycle_vs_mtp": delta_vs_mtp,
+            "net_tokens_vs_mtp": net_tokens_vs_mtp,
             "by_order": {n: dict(v) for n, v in sorted(stats.by_order.items())},
         }
         if not stats.recorded:

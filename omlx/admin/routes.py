@@ -7671,25 +7671,78 @@ async def get_server_stats(
     }
 
 
-def _collect_loaded_vocabs() -> dict[str, str]:
-    """Return a map of loaded model_id -> RepoNgramTable vocab_key."""
+def _iter_loaded_tokenizers() -> list[tuple[str, str, Any]]:
+    """Yield (model_id, vocab_key, tokenizer) for all loaded engine models."""
     from ..patches.mlx_lm_mtp.repo_ngram import compute_vocab_key
 
     engine_pool = _get_engine_pool()
     if engine_pool is None:
-        return {}
+        return []
     entries = getattr(engine_pool, "_entries", None)
     if not isinstance(entries, dict):
-        return {}
-    vocabs: dict[str, str] = {}
+        return []
+    items: list[tuple[str, str, Any]] = []
     for model_id, entry in entries.items():
         engine = getattr(entry, "engine", None)
         tokenizer = getattr(engine, "tokenizer", None) if engine is not None else None
         if tokenizer is None:
             continue
         model_ref = getattr(tokenizer, "name_or_path", None) or model_id
-        vocabs[str(model_id)] = compute_vocab_key(tokenizer, model_ref)
-    return vocabs
+        items.append((str(model_id), compute_vocab_key(tokenizer, model_ref), tokenizer))
+    return items
+
+
+def _collect_loaded_vocabs() -> dict[str, str]:
+    """Return a map of loaded model_id -> RepoNgramTable vocab_key."""
+    return {model_id: vocab_key for model_id, vocab_key, _ in _iter_loaded_tokenizers()}
+
+
+def _safe_decode_tokens(tokenizer: Any, token_ids: Any) -> str:
+    if tokenizer is None or not isinstance(token_ids, list) or not token_ids:
+        return ""
+    try:
+        raw = tokenizer.decode(token_ids, skip_special_tokens=False)
+    except TypeError:
+        try:
+            raw = tokenizer.decode(token_ids)
+        except Exception:
+            return ""
+    except Exception:
+        return ""
+    return raw[:120] if isinstance(raw, str) else ""
+
+
+def _decode_top_entries_text(summary: dict[str, Any]) -> None:
+    """Populate readable key_text / continuation_text on top_entries when a tokenizer is loaded."""
+    tokenizers = {
+        vk: tok
+        for _, vk, tok in _iter_loaded_tokenizers()
+        if callable(getattr(tok, "decode", None))
+    }
+    if not tokenizers:
+        return
+    fallback_tok = next(iter(tokenizers.values()), None)
+    containers = [
+        *(r for r in (summary.get("repos") or []) if isinstance(r, dict)),
+        *(
+            [summary["totals"]]
+            if isinstance(summary.get("totals"), dict)
+            else []
+        ),
+    ]
+    for container in containers:
+        rep_vk = str(container.get("vocab_key") or "")
+        for entry in container.get("top_entries") or []:
+            if not isinstance(entry, dict):
+                continue
+            vk = str(entry.get("vocab_key") or rep_vk)
+            tok = tokenizers.get(vk) or fallback_tok
+            kt = _safe_decode_tokens(tok, entry.get("key_tokens"))
+            ct = _safe_decode_tokens(tok, entry.get("continuation_tokens"))
+            if kt:
+                entry["key_text"] = kt
+            if ct:
+                entry["continuation_text"] = ct
 
 
 class RepoNgramPrewarmRequest(BaseModel):
@@ -7720,6 +7773,7 @@ async def get_repo_ngram_stats(
         include_recent=include_recent,
         include_disk=include_disk,
     )
+    _decode_top_entries_text(summary)
     summary["loaded_vocabs"] = _collect_loaded_vocabs()
     return summary
 

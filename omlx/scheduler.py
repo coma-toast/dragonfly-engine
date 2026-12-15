@@ -6354,16 +6354,31 @@ class Scheduler:
         table = _repo_ngram.get_repo_ngram_manager().get_or_create(
             repo_id, vocab_key, config=cfg
         )
+        t_ingest = time.perf_counter()
+        ingest_stats: dict[str, int] = {}
         prompt_ids = getattr(request, "prompt_token_ids", None)
         if prompt_ids:
-            table.ingest_prompt_incremental(prompt_ids)
+            table.ingest_prompt_incremental(prompt_ids, stats_out=ingest_stats)
         ast_texts = getattr(params, "ast_draft_texts", None)
         if ast_texts and getattr(self, "tokenizer", None) is not None:
             encode = getattr(self.tokenizer, "encode", None)
             if callable(encode):
                 for snippet in ast_texts:
-                    table.ingest_dedup_text(snippet, encode, weight=2)
+                    table.ingest_dedup_text(
+                        snippet, encode, weight=2, stats_out=ingest_stats
+                    )
+        ingest_ms = max(0.0, (time.perf_counter() - t_ingest) * 1000.0)
         _repo_ngram.bind_uid(self.model, uid, table)
+        _repo_ngram.record_uid_ingest(
+            self.model,
+            uid,
+            ingest_ms=ingest_ms,
+            prompt_chunks_new=ingest_stats.get("prompt_chunks_new", 0),
+            prompt_chunks_deduped=ingest_stats.get("prompt_chunks_deduped", 0),
+            ast_drafts_new=ingest_stats.get("ast_drafts_new", 0),
+            ast_drafts_deduped=ingest_stats.get("ast_drafts_deduped", 0),
+            adaptive_draft=cfg.adaptive_draft,
+        )
 
     def _finalize_repo_ngram_request_stats(
         self, uid: int, request: "Request | None" = None
@@ -6373,6 +6388,8 @@ class Scheduler:
         completion_tokens = 0
         prompt_tokens = 0
         gen_duration = 0.0
+        ttft_s = 0.0
+        cached_tokens = 0
         if request is not None:
             out_ids = getattr(request, "output_token_ids", None)
             completion_tokens = (
@@ -6382,14 +6399,22 @@ class Scheduler:
             )
             prompt_tokens = int(getattr(request, "num_prompt_tokens", 0) or 0)
             started_at = getattr(request, "generation_started_at", None)
+            arrival_at = getattr(request, "arrival_time", None)
             if started_at is not None:
                 gen_duration = max(0.0, time.monotonic() - float(started_at))
+                if arrival_at is not None:
+                    ttft_s = max(0.0, float(started_at) - float(arrival_at))
+            raw_cached = getattr(request, "cached_tokens", 0) or 0
+            resumed = getattr(request, "prefill_resumed_tokens", 0) or 0
+            cached_tokens = max(0, int(raw_cached) - int(resumed))
         return _repo_ngram.finalize_uid_request_stats(
             self.model,
             uid,
             completion_tokens=completion_tokens,
             prompt_tokens=prompt_tokens,
             generation_duration=gen_duration,
+            ttft_s=ttft_s,
+            cached_tokens=cached_tokens,
         )
 
     def _release_repo_ngram_uid(

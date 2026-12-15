@@ -4948,14 +4948,26 @@ def _context_copy_drafts(
         # the block replaces it: DSpark already drafts repeated text accurately.
         block = state.depth
     if block is None:
-        return copier.propose(room)
-    if copier.wide_window:
+        copied = copier.propose(room)
+    elif copier.wide_window:
         copied = copier.propose(min(room, block), wide_limit=room, min_block=block)
         if len(copied) > block:
             return copied
     else:
         copied = copier.propose(min(room, block), min_block=block)
-    return copied if len(copied) == block else []
+    result = copied if (block is None or len(copied) == block) else []
+    if not result:
+        ev = getattr(copier, "last_adaptive_event", None)
+        if ev in ("short_skip", "cooldown_skip"):
+            uids = getattr(gen_batch, "uids", None)
+            if uids:
+                _repo_ngram.record_uid_adaptive_event(
+                    gen_batch.model,
+                    uids[0],
+                    short_skip=(ev == "short_skip"),
+                    cooldown_skip=(ev == "cooldown_skip"),
+                )
+    return result
 
 
 def _copy_draft_q(copied: List[int], vocab: int) -> SparseDraftQ:
@@ -5396,6 +5408,13 @@ def _run_verify_cycle_chain(
                 full_accept=(k > 0 and m == k),
             )
         state.context_copy.observe(m, k)
+        if copy_source == "repo":
+            _repo_ngram.record_uid_adaptive_event(
+                gen_batch.model,
+                uid,
+                budget=int(getattr(state.context_copy, "peak_repo_budget", 0) or 0),
+                streak=int(getattr(state.context_copy, "max_repo_streak", 0) or 0),
+            )
     else:
         # A batch policy can lower state.depth below the drafts a row holds.
         depth = max(state.depth, k)
