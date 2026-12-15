@@ -4947,14 +4947,23 @@ def _context_copy_drafts(
         # Copies verify in DSpark's window sizes, and only a copy that fills
         # the block replaces it: DSpark already drafts repeated text accurately.
         block = state.depth
+    has_repo = copier._repo_table is not None
     if block is None:
         copied = copier.propose(room)
     elif copier.wide_window:
-        copied = copier.propose(min(room, block), wide_limit=room, min_block=block)
+        copied = (
+            copier.propose(min(room, block), wide_limit=room, min_block=block)
+            if has_repo
+            else copier.propose(min(room, block), wide_limit=room)
+        )
         if len(copied) > block:
             return copied
     else:
-        copied = copier.propose(min(room, block), min_block=block)
+        copied = (
+            copier.propose(min(room, block), min_block=block)
+            if has_repo
+            else copier.propose(min(room, block))
+        )
     result = copied if (block is None or len(copied) == block) else []
     if not result:
         ev = getattr(copier, "last_adaptive_event", None)
