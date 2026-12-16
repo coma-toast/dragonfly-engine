@@ -21,6 +21,7 @@ repository across turns and requests. Unlike ``ContextCopy``'s per-request
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import logging
@@ -927,17 +928,19 @@ class RepoNgramTable:
         config: Optional[RepoNgramConfig] = None,
         *,
         path: Optional[Path] = None,
+        data: Optional[Dict[str, Any]] = None,
         clock: Callable[[], float] = time.time,
     ) -> "RepoNgramTable":
         """Load a persisted table snapshot, pruning expired entries and handling corruption."""
         table = cls(repo_id, vocab_key, config=config, clock=clock)
         target = path or table.snapshot_path
-        if not target.exists():
+        if data is None and not target.exists():
             return table
 
         try:
-            with target.open("r", encoding="utf-8") as fh:
-                data = json.load(fh)
+            if data is None:
+                with target.open("r", encoding="utf-8") as fh:
+                    data = json.load(fh)
             if not isinstance(data, dict) or data.get("version") != _SNAPSHOT_VERSION:
                 raise ValueError("Unsupported repo ngram snapshot version")
             raw_entries = data.get("entries")
@@ -1759,6 +1762,9 @@ class RepoNgramManager:
         self._clock = clock
         self._lock = threading.RLock()
         self._tables: "OrderedDict[Tuple[str, str], RepoNgramTable]" = OrderedDict()
+        self._disk_report_cache: Dict[
+            Tuple[str, int, bool], Tuple[Tuple[int, int], str, str, Dict[str, Any]]
+        ] = {}
 
     def get_or_create(
         self,
@@ -1816,20 +1822,38 @@ class RepoNgramManager:
                     continue
                 tables.append(tbl)
 
+        reports: List[Dict[str, Any]] = [
+            tbl.analytics(top_k=top_k, include_recent=include_recent)
+            for tbl in tables
+        ]
+
         if include_disk:
             scan_dir = Path(cache_dir) if cache_dir is not None else DEFAULT_CACHE_DIR
             if scan_dir.exists() and scan_dir.is_dir():
                 for snap_path in sorted(scan_dir.glob("*.json")):
                     try:
+                        st = snap_path.stat()
+                        sig = (st.st_mtime_ns, st.st_size)
+                        cache_key = (str(snap_path), top_k, include_recent)
+                        with self._lock:
+                            cached = self._disk_report_cache.get(cache_key)
+                        if cached is not None and cached[0] == sig:
+                            _, vk, rid, report = cached
+                            if not rid or not vk or (vk, rid) in seen_keys:
+                                continue
+                            if repo_id and rid != repo_id:
+                                continue
+                            seen_keys.add((vk, rid))
+                            reports.append(copy.deepcopy(report))
+                            continue
+
                         with snap_path.open("r", encoding="utf-8") as fh:
                             meta = json.load(fh)
                         if not isinstance(meta, dict):
                             continue
                         rid = str(meta.get("repo_id") or "")
                         vk = str(meta.get("vocab_key") or "")
-                        if not rid or not vk or (vk, rid) in seen_keys:
-                            continue
-                        if repo_id and rid != repo_id:
+                        if not rid or not vk:
                             continue
                         raw_cfg = meta.get("config") if isinstance(meta.get("config"), dict) else {}
                         cfg = RepoNgramConfig(
@@ -1841,17 +1865,25 @@ class RepoNgramManager:
                             cache_dir=scan_dir,
                         )
                         tbl = RepoNgramTable.load(
-                            rid, vk, config=cfg, path=snap_path, clock=self._clock
+                            rid,
+                            vk,
+                            config=cfg,
+                            path=snap_path,
+                            data=meta,
+                            clock=self._clock,
                         )
+                        report = tbl.analytics(top_k=top_k, include_recent=include_recent)
+                        with self._lock:
+                            self._disk_report_cache[cache_key] = (sig, vk, rid, report)
+                        if (vk, rid) in seen_keys:
+                            continue
+                        if repo_id and rid != repo_id:
+                            continue
                         seen_keys.add((vk, rid))
-                        tables.append(tbl)
+                        reports.append(copy.deepcopy(report))
                     except (OSError, json.JSONDecodeError, TypeError, ValueError):
                         continue
 
-        reports = [
-            tbl.analytics(top_k=top_k, include_recent=include_recent)
-            for tbl in tables
-        ]
         return _aggregate_repo_reports(reports)
 
     def reset_analytics(
@@ -1877,6 +1909,7 @@ class RepoNgramManager:
     def clear(self) -> None:
         with self._lock:
             self._tables.clear()
+            self._disk_report_cache.clear()
 
 
 @dataclass

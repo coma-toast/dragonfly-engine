@@ -140,3 +140,68 @@ def test_vlm_repo_ngram_canonical_model_id_and_wiring():
         assert "ngram_repo_id=kwargs.get(\"ngram_repo_id\")" in src
         assert "ast_draft_texts=kwargs.get(\"ast_draft_texts\")" in src
         assert "repo_ngram_stats=getattr(output, \"repo_ngram_stats\", None)" in src
+
+
+def test_prewarm_resolves_single_loaded_model_among_unloaded_entries(tmp_path):
+    from omlx.admin.routes import require_admin, router as admin_router
+
+    class _FakeTokenizer:
+        name_or_path = "fake/gemma-4-test"
+
+        def get_vocab(self):
+            return {"def": 1, "foo": 2, "return": 3, "bar": 4}
+
+        def encode(self, text, add_special_tokens=False):
+            return [10 + (ord(ch) % 90) for ch in text[:40]]
+
+    tok = _FakeTokenizer()
+    expected_vk = compute_vocab_key(tok, tok.name_or_path)
+    fake_pool = SimpleNamespace(
+        _entries={
+            "unloaded-1": SimpleNamespace(engine=None),
+            "gemma-loaded": SimpleNamespace(engine=SimpleNamespace(tokenizer=tok)),
+            "unloaded-2": SimpleNamespace(engine=None),
+        }
+    )
+
+    mgr = RepoNgramManager()
+    app = FastAPI()
+    app.include_router(admin_router)
+    app.dependency_overrides[require_admin] = lambda: True
+
+    with (
+        patch.object(repo_ngram, "get_repo_ngram_manager", return_value=mgr),
+        patch.object(repo_ngram, "DEFAULT_CACHE_DIR", tmp_path),
+        patch("omlx.admin.routes._get_engine_pool", return_value=fake_pool),
+        TestClient(app) as client,
+    ):
+        resp = client.post(
+            "/admin/api/ngram/prewarm",
+            json={
+                "repo_id": "repo-beta",
+                "texts": ["def foo(): return bar\n"],
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "ok"
+        assert data["vocab_key"] == expected_vk
+        assert data["entries_added"] > 0
+
+
+def test_analytics_summary_caches_unchanged_disk_snapshots(tmp_path):
+    cfg = RepoNgramConfig(min_n=3, max_n=4, persist=True, cache_dir=tmp_path)
+    table = RepoNgramTable("repo-cache", "vk-cache", config=cfg)
+    table.ingest([1, 2, 3, 4, 5, 6, 7])
+    table.save()
+
+    mgr = RepoNgramManager()
+    with patch.object(
+        RepoNgramTable, "load", wraps=RepoNgramTable.load
+    ) as spy_load:
+        first = mgr.analytics_summary(include_disk=True, cache_dir=tmp_path)
+        second = mgr.analytics_summary(include_disk=True, cache_dir=tmp_path)
+        assert spy_load.call_count == 1
+        assert len(first["repos"]) == 1
+        assert first["repos"][0]["repo_id"] == "repo-cache"
+        assert second["repos"][0]["repo_id"] == "repo-cache"
