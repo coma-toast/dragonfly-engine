@@ -34,6 +34,7 @@ from .. import live_rows
 from . import cache_rollback as _rollback_mod
 from . import context_copy as _context_copy
 from . import prompt_priming as _prompt_priming
+from . import repo_ngram as _repo_ngram
 
 logger = logging.getLogger(__name__)
 
@@ -820,6 +821,10 @@ class _MtpStats:
     copy_cycles: int = 0
     copy_drafted: int = 0
     copy_accepted: int = 0
+    repo_ngram_cycles: int = 0
+    repo_ngram_drafted: int = 0
+    repo_ngram_accepted: int = 0
+    repo_ngram_full_accepts: int = 0
     # Component-level timings. Help diagnose where MTP overhead comes from
     # when accept rate is healthy but wall-clock throughput isn't.
     backbone_ms: float = 0.0  # cumulative time inside the 2-token verify forward
@@ -4341,6 +4346,11 @@ def _log_mtp_stats(uid: Any, stats: "_MtpStats", finish_reason: str) -> None:
             f" copy={stats.copy_accepted}/{stats.copy_drafted}"
             f" in {stats.copy_cycles}"
         )
+    if stats.repo_ngram_cycles:
+        depth_str += (
+            f" repo_ngram={stats.repo_ngram_accepted}/{stats.repo_ngram_drafted}"
+            f" in {stats.repo_ngram_cycles}"
+        )
     tpc = total_emits / stats.cycles if stats.cycles else 0.0
     logger.info(
         "MTP[%s] finish=%s tokens=%d cycles=%d tok/cycle=%.2f accept=%d/%d (%s)%s "
@@ -4912,6 +4922,13 @@ def _context_copy_drafts(
         # (GLM-5.3's indexer pool rolls back at most 8 rows, Inkling 2 verifies
         # 16); without one only row-exact targets cover 16-row windows.
         cap = _max_verify_rows(gen_batch.model)
+        uids = getattr(gen_batch, "uids", None)
+        repo_table = _repo_ngram.get_uid_table(gen_batch.model, uids[0]) if uids else None
+        adaptive_repo_draft = (
+            bool(getattr(getattr(repo_table, "config", None), "adaptive_draft", True))
+            if repo_table is not None
+            else False
+        )
         state.context_copy = _context_copy.ContextCopy(
             wide_window=(
                 cap > _context_copy.MAX_COPY
@@ -4921,6 +4938,9 @@ def _context_copy_drafts(
             wide_after_one_window=getattr(
                 _drafter_for(gen_batch.model), "wide_after_one_window", False
             ),
+            repo_table=repo_table,
+            skip_initial_repo_ingest=repo_table is not None,
+            adaptive_repo_draft=adaptive_repo_draft,
         )
     copier = state.context_copy
     state.copy_untimed = copier.extend(gen_batch.tokens[0], committed_ids)
@@ -4932,15 +4952,36 @@ def _context_copy_drafts(
         # Copies verify in DSpark's window sizes, and only a copy that fills
         # the block replaces it: DSpark already drafts repeated text accurately.
         block = state.depth
+    has_repo = copier._repo_table is not None
     if block is None:
-        return copier.propose(room)
-    if copier.wide_window:
-        copied = copier.propose(min(room, block), wide_limit=room)
+        copied = copier.propose(room)
+    elif copier.wide_window:
+        copied = (
+            copier.propose(min(room, block), wide_limit=room, min_block=block)
+            if has_repo
+            else copier.propose(min(room, block), wide_limit=room)
+        )
         if len(copied) > block:
             return copied
     else:
-        copied = copier.propose(min(room, block))
-    return copied if len(copied) == block else []
+        copied = (
+            copier.propose(min(room, block), min_block=block)
+            if has_repo
+            else copier.propose(min(room, block))
+        )
+    result = copied if (block is None or len(copied) == block) else []
+    if not result:
+        ev = getattr(copier, "last_adaptive_event", None)
+        if ev in ("short_skip", "cooldown_skip"):
+            uids = getattr(gen_batch, "uids", None)
+            if uids:
+                _repo_ngram.record_uid_adaptive_event(
+                    gen_batch.model,
+                    uids[0],
+                    short_skip=(ev == "short_skip"),
+                    cooldown_skip=(ev == "cooldown_skip"),
+                )
+    return result
 
 
 def _copy_draft_q(copied: List[int], vocab: int) -> SparseDraftQ:
@@ -5348,11 +5389,46 @@ def _run_verify_cycle_chain(
 
     # --- stats ---
     state.stats.cycles += 1
+    uid = gen_batch.uids[0] if getattr(gen_batch, "uids", None) else getattr(state, "uid", None)
     if copy_cycle:
         state.stats.copy_cycles += 1
         state.stats.copy_drafted += k
         state.stats.copy_accepted += m
+        copy_source = getattr(state.context_copy, "last_source", None)
+        if copy_source == "repo":
+            key_len = getattr(state.context_copy, "last_repo_key_len", None)
+            full_acc = k > 0 and m == k
+            state.stats.repo_ngram_cycles += 1
+            state.stats.repo_ngram_drafted += k
+            state.stats.repo_ngram_accepted += m
+            if full_acc:
+                state.stats.repo_ngram_full_accepts += 1
+            _repo_ngram.record_uid_cycle(
+                gen_batch.model,
+                uid,
+                source="repo",
+                drafted=k,
+                accepted=m,
+                key_len=key_len,
+                full_accept=full_acc,
+            )
+        else:
+            _repo_ngram.record_uid_cycle(
+                gen_batch.model,
+                uid,
+                source="context",
+                drafted=k,
+                accepted=m,
+                full_accept=(k > 0 and m == k),
+            )
         state.context_copy.observe(m, k)
+        if copy_source == "repo":
+            _repo_ngram.record_uid_adaptive_event(
+                gen_batch.model,
+                uid,
+                budget=int(getattr(state.context_copy, "peak_repo_budget", 0) or 0),
+                streak=int(getattr(state.context_copy, "max_repo_streak", 0) or 0),
+            )
     else:
         # A batch policy can lower state.depth below the drafts a row holds.
         depth = max(state.depth, k)
@@ -5367,6 +5443,14 @@ def _run_verify_cycle_chain(
             else:
                 break
         state.stats.accepts += m
+        _repo_ngram.record_uid_cycle(
+            gen_batch.model,
+            uid,
+            source="mtp",
+            drafted=k,
+            accepted=m,
+            full_accept=(k > 0 and m == k),
+        )
     if m < k:
         state.stats.rejects += 1
     state.stats.sample_ms += (time.perf_counter() - t0) * 1000

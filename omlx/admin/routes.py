@@ -24,6 +24,7 @@ import stat
 import subprocess
 import sys
 import time
+import urllib.request
 from collections import deque
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
@@ -31,7 +32,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 import requests
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from packaging.version import InvalidVersion, Version
 from pydantic import (
@@ -7645,6 +7646,17 @@ async def get_server_stats(
         global_settings,
         model_filter=model,
     )
+    repo_ngram_totals: dict[str, Any] = {}
+    try:
+        from ..patches.mlx_lm_mtp.repo_ngram import get_repo_ngram_manager
+
+        repo_ngram_totals = get_repo_ngram_manager().analytics_summary(
+            top_k=0,
+            include_recent=False,
+            include_disk=False,
+        )["totals"]
+    except Exception:
+        repo_ngram_totals = {}
 
     return {
         **snapshot,
@@ -7656,7 +7668,259 @@ async def get_server_stats(
         "engines": _get_engine_info(),
         "active_models": active_models_data,
         "runtime_cache": runtime_cache_data,
+        "repo_ngram": repo_ngram_totals,
     }
+
+
+def _iter_loaded_tokenizers() -> list[tuple[str, str, Any]]:
+    """Yield (model_id, vocab_key, tokenizer) for all loaded engine models."""
+    from ..patches.mlx_lm_mtp.repo_ngram import compute_vocab_key
+
+    engine_pool = _get_engine_pool()
+    if engine_pool is None:
+        return []
+    entries = getattr(engine_pool, "_entries", None)
+    if not isinstance(entries, dict):
+        return []
+    items: list[tuple[str, str, Any]] = []
+    for model_id, entry in entries.items():
+        engine = getattr(entry, "engine", None)
+        tokenizer = getattr(engine, "tokenizer", None) if engine is not None else None
+        if tokenizer is None:
+            continue
+        model_ref = getattr(tokenizer, "name_or_path", None) or model_id
+        items.append((str(model_id), compute_vocab_key(tokenizer, model_ref), tokenizer))
+    return items
+
+
+def _collect_loaded_vocabs() -> dict[str, str]:
+    """Return a map of loaded model_id -> RepoNgramTable vocab_key."""
+    return {model_id: vocab_key for model_id, vocab_key, _ in _iter_loaded_tokenizers()}
+
+
+def _safe_decode_tokens(tokenizer: Any, token_ids: Any) -> str:
+    if tokenizer is None or not isinstance(token_ids, list) or not token_ids:
+        return ""
+    try:
+        raw = tokenizer.decode(token_ids, skip_special_tokens=False)
+    except TypeError:
+        try:
+            raw = tokenizer.decode(token_ids)
+        except Exception:
+            return ""
+    except Exception:
+        return ""
+    return raw[:120] if isinstance(raw, str) else ""
+
+
+def _decode_top_entries_text(summary: dict[str, Any]) -> None:
+    """Populate readable key_text / continuation_text on top_entries when a tokenizer is loaded."""
+    tokenizers = {
+        vk: tok
+        for _, vk, tok in _iter_loaded_tokenizers()
+        if callable(getattr(tok, "decode", None))
+    }
+    if not tokenizers:
+        return
+    fallback_tok = next(iter(tokenizers.values()), None)
+    containers = [
+        *(r for r in (summary.get("repos") or []) if isinstance(r, dict)),
+        *(
+            [summary["totals"]]
+            if isinstance(summary.get("totals"), dict)
+            else []
+        ),
+    ]
+    for container in containers:
+        rep_vk = str(container.get("vocab_key") or "")
+        for entry in container.get("top_entries") or []:
+            if not isinstance(entry, dict):
+                continue
+            vk = str(entry.get("vocab_key") or rep_vk)
+            tok = tokenizers.get(vk) or fallback_tok
+            kt = _safe_decode_tokens(tok, entry.get("key_tokens"))
+            ct = _safe_decode_tokens(tok, entry.get("continuation_tokens"))
+            if kt:
+                entry["key_text"] = kt
+            if ct:
+                entry["continuation_text"] = ct
+
+
+_last_dragonfly_api_at: float = 0.0
+
+
+def _record_dragonfly_activity() -> None:
+    """Record the latest timestamp of Dragonfly N-gram API activity."""
+    global _last_dragonfly_api_at
+    _last_dragonfly_api_at = time.time()
+
+
+def _probe_local_dragonfly_health(
+    base_url: str, timeout: float = 0.8
+) -> tuple[bool, str, str]:
+    """Probe a local Dragonfly ast-context-cache /health endpoint."""
+    req = urllib.request.Request(f"{base_url}/health", method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", None)
+            if status is None and callable(getattr(resp, "getcode", None)):
+                status = resp.getcode()
+            if status != 200:
+                return False, "", ""
+            raw = resp.read()
+    except Exception:
+        return False, "", ""
+
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return False, "", ""
+
+    if not isinstance(data, dict) or data.get("status") != "healthy":
+        return False, "", ""
+
+    instance = str(data.get("instance") or data.get("instance_name") or "")
+    version = str(data.get("version") or "")
+    return True, instance, version
+
+
+class RepoNgramPrewarmRequest(BaseModel):
+    """Request body for POST /admin/api/ngram/prewarm."""
+
+    repo_id: str
+    model: Optional[str] = None
+    vocab_key: Optional[str] = None
+    texts: list[str] | None = None
+    token_sequences: list[list[int]] | None = None
+    weight: int = 1
+
+
+@router.get("/api/dragonfly-status")
+async def get_dragonfly_status(is_admin: bool = Depends(require_admin)):
+    """Return Dragonfly connection status via local health probe or recent N-gram API activity."""
+    base = os.environ.get("DRAGONFLY_MCP_URL", "http://127.0.0.1:7821").rstrip("/")
+    local_healthy, instance, version = await asyncio.to_thread(
+        _probe_local_dragonfly_health, base, 0.8
+    )
+    last_seen = _last_dragonfly_api_at
+    recent_api = last_seen > 0 and (time.time() - last_seen) < 300.0
+    return {
+        "connected": bool(local_healthy or recent_api),
+        "local_healthy": local_healthy,
+        "recent_api": recent_api,
+        "instance": instance,
+        "version": version,
+        "last_seen_at": last_seen or None,
+        "dashboard_url": os.environ.get(
+            "DRAGONFLY_DASHBOARD_URL", "http://127.0.0.1:7830"
+        ),
+    }
+
+
+@router.get("/api/ngram/stats")
+async def get_repo_ngram_stats(
+    repo_id: str = "",
+    top_k: int = Query(default=10, ge=0, le=100),
+    include_recent: bool = True,
+    include_disk: bool = True,
+    is_admin: bool = Depends(require_admin),
+):
+    """Return dynamic per-repo N-gram effectiveness analytics."""
+    from ..patches.mlx_lm_mtp.repo_ngram import get_repo_ngram_manager
+
+    _record_dragonfly_activity()
+
+    summary = get_repo_ngram_manager().analytics_summary(
+        repo_id=repo_id,
+        top_k=top_k,
+        include_recent=include_recent,
+        include_disk=include_disk,
+    )
+    _decode_top_entries_text(summary)
+    summary["loaded_vocabs"] = _collect_loaded_vocabs()
+    return summary
+
+
+@router.post("/api/ngram/prewarm")
+async def prewarm_repo_ngram(
+    payload: RepoNgramPrewarmRequest,
+    is_admin: bool = Depends(require_admin),
+):
+    """Non-destructively seed or merge N-grams for a repository table."""
+    from ..patches.mlx_lm_mtp.repo_ngram import (
+        RepoNgramConfig,
+        compute_vocab_key,
+        get_repo_ngram_manager,
+    )
+
+    _record_dragonfly_activity()
+
+    repo_id = payload.repo_id.strip()
+    if not repo_id:
+        raise HTTPException(status_code=400, detail="repo_id must not be empty")
+
+    tokenizer = None
+    engine_pool = _get_engine_pool()
+    if engine_pool is not None:
+        entries = getattr(engine_pool, "_entries", None)
+        if isinstance(entries, dict):
+            entry = entries.get(payload.model) if payload.model else None
+            if entry is None and not payload.model and len(entries) == 1:
+                entry = next(iter(entries.values()))
+            engine = getattr(entry, "engine", None) if entry is not None else None
+            tokenizer = getattr(engine, "tokenizer", None) if engine is not None else None
+
+    vocab_key = (payload.vocab_key or "").strip()
+    if not vocab_key and tokenizer is not None:
+        model_ref = getattr(tokenizer, "name_or_path", None) or payload.model
+        vocab_key = compute_vocab_key(tokenizer, model_ref)
+    if not vocab_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Unable to resolve vocab_key; provide vocab_key or a loaded model.",
+        )
+
+    sequences: list[list[int]] = []
+    if payload.token_sequences:
+        sequences.extend([int(t) for t in seq] for seq in payload.token_sequences if seq)
+    if payload.texts:
+        if tokenizer is None or not callable(getattr(tokenizer, "encode", None)):
+            raise HTTPException(
+                status_code=400,
+                detail="texts requires a loaded model tokenizer; pass token_sequences instead.",
+            )
+        for text in payload.texts:
+            if text:
+                encoded = tokenizer.encode(text, add_special_tokens=False)
+                if encoded:
+                    sequences.append([int(t) for t in encoded])
+
+    table = get_repo_ngram_manager().get_or_create(repo_id, vocab_key)
+    result = table.prewarm_sequences(sequences, weight=payload.weight, persist=True)
+    return {
+        "status": "ok",
+        "repo_id": repo_id,
+        "vocab_key": vocab_key,
+        **result,
+    }
+
+
+@router.post("/api/ngram/stats/reset")
+async def reset_repo_ngram_stats(
+    repo_id: str = "",
+    clear_entries: bool = False,
+    is_admin: bool = Depends(require_admin),
+):
+    """Reset dynamic per-repo N-gram analytics counters (and optionally entries)."""
+    from ..patches.mlx_lm_mtp.repo_ngram import get_repo_ngram_manager
+
+    _record_dragonfly_activity()
+
+    tables_reset = get_repo_ngram_manager().reset_analytics(
+        repo_id=repo_id,
+        clear_entries=clear_entries,
+    )
+    return {"status": "ok", "tables_reset": tables_reset}
 
 
 @router.get("/api/activity")
