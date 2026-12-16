@@ -24,6 +24,7 @@ import stat
 import subprocess
 import sys
 import time
+import urllib.request
 from collections import deque
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
@@ -7745,6 +7746,44 @@ def _decode_top_entries_text(summary: dict[str, Any]) -> None:
                 entry["continuation_text"] = ct
 
 
+_last_dragonfly_api_at: float = 0.0
+
+
+def _record_dragonfly_activity() -> None:
+    """Record the latest timestamp of Dragonfly N-gram API activity."""
+    global _last_dragonfly_api_at
+    _last_dragonfly_api_at = time.time()
+
+
+def _probe_local_dragonfly_health(
+    base_url: str, timeout: float = 0.8
+) -> tuple[bool, str, str]:
+    """Probe a local Dragonfly ast-context-cache /health endpoint."""
+    req = urllib.request.Request(f"{base_url}/health", method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", None)
+            if status is None and callable(getattr(resp, "getcode", None)):
+                status = resp.getcode()
+            if status != 200:
+                return False, "", ""
+            raw = resp.read()
+    except Exception:
+        return False, "", ""
+
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return False, "", ""
+
+    if not isinstance(data, dict) or data.get("status") != "healthy":
+        return False, "", ""
+
+    instance = str(data.get("instance") or data.get("instance_name") or "")
+    version = str(data.get("version") or "")
+    return True, instance, version
+
+
 class RepoNgramPrewarmRequest(BaseModel):
     """Request body for POST /admin/api/ngram/prewarm."""
 
@@ -7754,6 +7793,28 @@ class RepoNgramPrewarmRequest(BaseModel):
     texts: list[str] | None = None
     token_sequences: list[list[int]] | None = None
     weight: int = 1
+
+
+@router.get("/api/dragonfly-status")
+async def get_dragonfly_status(is_admin: bool = Depends(require_admin)):
+    """Return Dragonfly connection status via local health probe or recent N-gram API activity."""
+    base = os.environ.get("DRAGONFLY_MCP_URL", "http://127.0.0.1:7821").rstrip("/")
+    local_healthy, instance, version = await asyncio.to_thread(
+        _probe_local_dragonfly_health, base, 0.8
+    )
+    last_seen = _last_dragonfly_api_at
+    recent_api = last_seen > 0 and (time.time() - last_seen) < 300.0
+    return {
+        "connected": bool(local_healthy or recent_api),
+        "local_healthy": local_healthy,
+        "recent_api": recent_api,
+        "instance": instance,
+        "version": version,
+        "last_seen_at": last_seen or None,
+        "dashboard_url": os.environ.get(
+            "DRAGONFLY_DASHBOARD_URL", "http://127.0.0.1:7830"
+        ),
+    }
 
 
 @router.get("/api/ngram/stats")
@@ -7766,6 +7827,8 @@ async def get_repo_ngram_stats(
 ):
     """Return dynamic per-repo N-gram effectiveness analytics."""
     from ..patches.mlx_lm_mtp.repo_ngram import get_repo_ngram_manager
+
+    _record_dragonfly_activity()
 
     summary = get_repo_ngram_manager().analytics_summary(
         repo_id=repo_id,
@@ -7789,6 +7852,8 @@ async def prewarm_repo_ngram(
         compute_vocab_key,
         get_repo_ngram_manager,
     )
+
+    _record_dragonfly_activity()
 
     repo_id = payload.repo_id.strip()
     if not repo_id:
@@ -7848,6 +7913,8 @@ async def reset_repo_ngram_stats(
 ):
     """Reset dynamic per-repo N-gram analytics counters (and optionally entries)."""
     from ..patches.mlx_lm_mtp.repo_ngram import get_repo_ngram_manager
+
+    _record_dragonfly_activity()
 
     tables_reset = get_repo_ngram_manager().reset_analytics(
         repo_id=repo_id,
