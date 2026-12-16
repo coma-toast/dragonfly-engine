@@ -7830,7 +7830,8 @@ async def get_repo_ngram_stats(
 
     _record_dragonfly_activity()
 
-    summary = get_repo_ngram_manager().analytics_summary(
+    summary = await asyncio.to_thread(
+        get_repo_ngram_manager().analytics_summary,
         repo_id=repo_id,
         top_k=top_k,
         include_recent=include_recent,
@@ -7860,15 +7861,20 @@ async def prewarm_repo_ngram(
         raise HTTPException(status_code=400, detail="repo_id must not be empty")
 
     tokenizer = None
-    engine_pool = _get_engine_pool()
-    if engine_pool is not None:
-        entries = getattr(engine_pool, "_entries", None)
-        if isinstance(entries, dict):
-            entry = entries.get(payload.model) if payload.model else None
-            if entry is None and not payload.model and len(entries) == 1:
-                entry = next(iter(entries.values()))
-            engine = getattr(entry, "engine", None) if entry is not None else None
-            tokenizer = getattr(engine, "tokenizer", None) if engine is not None else None
+    loaded_tokenizers = _iter_loaded_tokenizers()
+    if payload.model:
+        for model_id, _, tok in loaded_tokenizers:
+            if model_id == payload.model:
+                tokenizer = tok
+                break
+    elif payload.vocab_key:
+        target_vk = payload.vocab_key.strip()
+        for _, vk, tok in loaded_tokenizers:
+            if vk == target_vk:
+                tokenizer = tok
+                break
+    elif len(loaded_tokenizers) == 1:
+        _, _, tokenizer = loaded_tokenizers[0]
 
     vocab_key = (payload.vocab_key or "").strip()
     if not vocab_key and tokenizer is not None:
