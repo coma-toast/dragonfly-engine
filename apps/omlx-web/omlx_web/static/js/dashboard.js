@@ -258,6 +258,16 @@
             latestTransformersPypi: null,
             // Claude Desktop gateway profile state (macOS auto-config)
             claudeDesktop: { configured: false, working: false, message: '' },
+            // Dragonfly AST context cache connection state
+            dragonflyStatus: {
+                connected: false,
+                local_healthy: false,
+                recent_api: false,
+                instance: '',
+                version: '',
+                dashboard_url: 'http://127.0.0.1:7830',
+            },
+            _dragonflyStatusTimer: null,
             // Engines selectable for the DDGS Custom provider (ddgs 9.14.1 text registry)
             ddgsBackendList: ['brave', 'duckduckgo', 'grokipedia', 'mojeek', 'wikipedia', 'yahoo', 'yandex'],
 
@@ -856,6 +866,8 @@
                 ]);
 
                 this.fetchClaudeDesktopStatus();
+                this.fetchDragonflyStatus();
+                this._dragonflyStatusTimer = setInterval(() => this.fetchDragonflyStatus(), 15000);
 
                 this.startUpdateCheckTimer();
                 this.pollPrefillLending();
@@ -4436,6 +4448,8 @@
                     // The toggle writes/restores the Claude Desktop gateway
                     // profile server-side; refresh the shown state.
                     this.fetchClaudeDesktopStatus();
+                this.fetchDragonflyStatus();
+                this._dragonflyStatusTimer = setInterval(() => this.fetchDragonflyStatus(), 15000);
                 } catch (err) {
                     console.error('Failed to save Claude Code settings:', err);
                 }
@@ -4738,6 +4752,31 @@
                     this.claudeDesktop.configured = !!data.configured;
                 } catch (err) {
                     console.error('Failed to fetch Claude Desktop status:', err);
+                }
+            },
+
+            async fetchDragonflyStatus() {
+                try {
+                    const response = await fetch('/admin/api/dragonfly-status');
+                    if (!response.ok) {
+                        this.dragonflyStatus.connected = false;
+                        this.dragonflyStatus.local_healthy = false;
+                        this.dragonflyStatus.recent_api = false;
+                        return;
+                    }
+                    const data = await response.json();
+                    this.dragonflyStatus = {
+                        connected: !!data.connected,
+                        local_healthy: !!data.local_healthy,
+                        recent_api: !!data.recent_api,
+                        instance: data.instance || '',
+                        version: data.version || '',
+                        dashboard_url: data.dashboard_url || 'http://127.0.0.1:7830',
+                    };
+                } catch (err) {
+                    this.dragonflyStatus.connected = false;
+                    this.dragonflyStatus.local_healthy = false;
+                    this.dragonflyStatus.recent_api = false;
                 }
             },
 
