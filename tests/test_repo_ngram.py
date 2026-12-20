@@ -786,3 +786,273 @@ def test_adaptive_repo_ngram_block_drafter_gating_and_wide_ramp(tmp_path: Path):
     assert copier._repo_quiet == 10
     copier.extend(list(copier._ids), long_prefixes[5])
     assert copier.propose(7, wide_limit=64, min_block=7) == []
+
+
+def test_session_suffix_overlay_manager_ttl_lru_ring_buffer_and_snapshot(tmp_path: Path):
+    from omlx.patches.mlx_lm_mtp.session_suffix import (
+        SessionSuffixOverlay,
+        SessionSuffixOverlayManager,
+    )
+
+    clock = _FakeClock(start=10000.0)
+    repo_cfg = RepoNgramConfig(
+        min_n=3,
+        max_n=8,
+        max_continuation=15,
+        base_ttl_s=900.0,
+        hit_ttl_boost_s=600.0,
+        max_ttl_s=14400.0,
+        persist=False,
+        cache_dir=tmp_path,
+    )
+    repo_table = RepoNgramTable("repo-compaction", "vk1", config=repo_cfg, clock=clock)
+    repo_table.ingest([10, 20, 30, 40, 50, 60, 70, 80, 90])
+    _, repo_match = repo_table.propose([10, 20, 30, 40], limit=8)
+    assert repo_match is not None
+    repo_table.observe_hit(repo_match[0], repo_match[1], accepted=5, drafted=5)
+    repo_ttl_before = repo_table.ttl_health()["max_active_ttl_s"]
+    assert repo_ttl_before > 900.0
+
+    mgr = SessionSuffixOverlayManager(max_sessions=16, clock=clock)
+    ov = mgr.get_or_create(
+        "repo-compaction",
+        "vk1",
+        "sess-hot",
+        persist=True,
+        cache_dir=tmp_path,
+    )
+
+    # Distinct spans separated by -1 sentinels never match or copy across boundaries.
+    span_a = list(range(1000, 1020))
+    span_b = list(range(2000, 2030))
+    assert ov.ingest_tokens(span_a, weight=1) == len(span_a)
+    assert ov.ingest_tokens(span_a, weight=1) == 0  # digest dedup
+    assert ov.ingest_tokens(span_b, weight=1) == len(span_b)
+    assert ov.propose(span_a[-3:] + span_b[:3], limit=15) == ([], 0)
+
+    # Weight=2 span matches at >=6 tokens; weight=1 requires >=12 tokens.
+    weighted_span = list(range(3000, 3020))
+    ov.ingest_tokens(weighted_span, weight=2)
+    assert ov.propose(span_b[:8], limit=15) == ([], 0)
+    w_drafts, w_len = ov.propose(weighted_span[:6], limit=15, wide_window=True)
+    assert w_len == 6
+    assert w_drafts == weighted_span[6:13]
+
+    # >=12-token match boosts TTL on observe_hit and survives past base_ttl_s=900s.
+    d12, l12 = ov.propose(span_b[:12], limit=15, wide_window=True)
+    assert l12 == 12
+    assert d12 == span_b[12:27]
+    ov.observe_hit(accepted=15, drafted=15)
+    assert ov.stats_dict()["ttl_s"] == 1200.0
+    assert ov.stats_dict()["full_accepts"] == 1
+
+    # Save and reload atomic snapshot; advance past 900s (hot overlay survives, cold expires).
+    cold = mgr.get_or_create(
+        "repo-compaction", "vk1", "sess-cold", persist=True, cache_dir=tmp_path
+    )
+    cold.ingest_tokens(list(range(4000, 4030)), weight=1)
+    saved_path = ov.save()
+    assert saved_path is not None and saved_path.exists()
+    assert not list(tmp_path.glob(".*.tmp"))
+
+    clock.advance(950.0)
+    assert mgr.prune_expired() == 1
+    assert mgr.get("repo-compaction", "vk1", "sess-cold") is None
+    assert mgr.get("repo-compaction", "vk1", "sess-hot") is ov
+
+    reloaded = SessionSuffixOverlay.load(
+        "repo-compaction", "vk1", "sess-hot", cache_dir=tmp_path, clock=clock
+    )
+    assert reloaded.propose(span_b[:12], limit=15, wide_window=True)[0] == span_b[12:27]
+
+    # Fill manager beyond max_sessions=16 -> oldest LRU session is evicted cleanly.
+    for idx in range(16):
+        s_ov = mgr.get_or_create(
+            "repo-compaction", "vk1", f"sess-lru-{idx}", persist=False
+        )
+        s_ov.ingest_tokens(list(range(5000 + idx * 100, 5040 + idx * 100)))
+    assert mgr.summary("repo-compaction")["session_count"] == 16
+    assert mgr.get("repo-compaction", "vk1", "sess-hot") is None
+
+    # Ring buffer caps at 256K tokens (262144) when exceeding max_tokens.
+    big_ov = SessionSuffixOverlay(
+        "repo-compaction", "vk1", "sess-256k", persist=False, clock=clock
+    )
+    chunk_a = list(range(10000, 140000))
+    chunk_b = list(range(200000, 340000))
+    big_ov.ingest_tokens(chunk_a)
+    big_ov.ingest_tokens(chunk_b)
+    assert big_ov.stats_dict()["token_count"] <= 262144
+    assert big_ov.propose(chunk_a[:12], limit=15) == ([], 0)
+    assert big_ov.propose(chunk_b[-27:-15], limit=15, wide_window=True)[0] == chunk_b[-15:]
+
+    # Parent RepoNgramTable entries and boosted TTL remain completely intact.
+    assert repo_table.propose([10, 20, 30, 40], limit=8)[0] == [50, 60, 70, 80]
+    assert repo_table.ttl_health()["max_active_ttl_s"] == repo_ttl_before
+
+
+def test_context_copy_dual_tree_resolution_turn1_wide_and_uid_attribution(
+    monkeypatch, tmp_path: Path
+):
+    from omlx.patches.mlx_lm_mtp.session_suffix import SessionSuffixOverlay
+
+    clock = _FakeClock(start=20000.0)
+    cfg = RepoNgramConfig(
+        min_n=3,
+        max_n=8,
+        max_continuation=15,
+        persist=False,
+        adaptive_draft=True,
+        cache_dir=tmp_path,
+    )
+    repo_table = RepoNgramTable("repo-dual", "vk1", config=cfg, clock=clock)
+    overlay = SessionSuffixOverlay(
+        "repo-dual", "vk1", "sess-compact", persist=False, clock=clock
+    )
+
+    # Simulated 40K pre-compaction span ingested into Tier 1b overlay.
+    compacted_tail = list(range(7000, 7014))
+    compacted_cont = list(range(7100, 7120))
+    filler = [100 + (i % 50) for i in range(40000)]
+    overlay.ingest_tokens(filler + compacted_tail + compacted_cont, weight=1)
+
+    # Populate RepoNgramTable with overlapping 6-gram suffix -> different continuation.
+    repo_only_prefix = [8001, 8002, 8003, 8004, 8005, 8006]
+    repo_only_cont = [8101, 8102, 8103, 8104, 8105]
+    repo_table.ingest(compacted_tail[-6:] + [9901, 9902, 9903, 9904])
+    repo_table.ingest(repo_only_prefix + repo_only_cont)
+
+    # Compacted 2K prompt has intra-request match, session_suffix tail, and repo-only tail.
+    intra_match_tail = list(range(6000, 6014))
+    intra_cont = [6101, 6102, 6103, 6104, 6105]
+    compacted_prompt = (
+        [1 + (i % 30) for i in range(1900)]
+        + intra_match_tail
+        + intra_cont
+        + list(range(6200, 6250))
+    )
+
+    copier = ContextCopy(
+        wide_window=True,
+        repo_table=repo_table,
+        session_overlay=overlay,
+        skip_initial_repo_ingest=True,
+        adaptive_repo_draft=True,
+    )
+
+    # 1. Intra-request context wins over both session_suffix and repo.
+    copier.extend(compacted_prompt + intra_match_tail, [])
+    d_ctx = copier.propose(15)
+    assert d_ctx == intra_cont
+    assert copier.last_source == "context"
+    copier.observe(accepted=len(d_ctx), drafted=len(d_ctx))
+
+    # 2. SessionSuffixOverlay wins over RepoNgramTable and unlocks turn-1 wide_limit (15 tokens).
+    copier.extend(list(copier._ids), [9999] + compacted_tail)
+    d_sess = copier.propose(7, wide_limit=32)
+    assert d_sess == compacted_cont[:15]
+    assert copier.last_source == "session_suffix"
+    assert copier.last_session_match_len == len(compacted_tail)
+    copier.observe(accepted=15, drafted=15)
+    assert overlay.stats_dict()["accepted_tokens"] == 15
+    assert repo_table.total_hits == 0
+
+    # 3. RepoNgramTable handles non-session-matched prefix.
+    copier.extend(list(copier._ids), [9998] + repo_only_prefix)
+    d_repo = copier.propose(15)
+    assert d_repo == repo_only_cont[:3]
+    assert copier.last_source == "repo"
+    copier.observe(accepted=len(d_repo), drafted=len(d_repo))
+
+    # 3b. Session quiet cooldown (3 consecutive 0-accept misses -> quiet 6 cycles) skips overlay without altering _wide.
+    copier._wide = True
+    for _ in range(3):
+        copier.extend(list(copier._ids), [9997] + compacted_tail)
+        d_miss = copier.propose(15)
+        assert d_miss == compacted_cont[:15]
+        assert copier.last_source == "session_suffix"
+        copier.observe(accepted=0, drafted=len(d_miss))
+    assert copier._session_quiet == 6
+    assert copier._wide is True
+    copier.extend(list(copier._ids), [9996] + compacted_tail)
+    d_fallback = copier.propose(15)
+    assert copier.last_source != "session_suffix"
+    assert d_fallback == [9901, 9902, 9903]
+    assert copier.last_source == "repo"
+
+    # 4. End-to-end batch_generator + UidRequestStats attribution for session_suffix.
+    cache = SimpleNamespace(offset=len(compacted_tail))
+    model = SimpleNamespace(_omlx_mtp_commit_align=0, _omlx_mtp_row_exact_verify=True)
+    repo_ngram.bind_uid(model, 55, repo_table)
+    repo_ngram.bind_uid_session_overlay(model, 55, overlay)
+    try:
+        assert repo_ngram.get_uid_session_overlay(model, 55) is overlay
+        state = bg._MtpState(
+            uid=55,
+            chain=True,
+            depth=3,
+            mtp_cache=[],
+            next_main=mx.array([compacted_tail[-1]], dtype=mx.uint32),
+            drafts=mx.array([1, 2, 3], dtype=mx.uint32),
+            draft_lps=[mx.zeros((32,)) for _ in range(3)],
+        )
+        batch = SimpleNamespace(
+            model=model,
+            uids=[55],
+            prompt_cache=[cache],
+            tokens=[compacted_tail[:-1]],
+            samplers=[None],
+            fallback_sampler=lambda lp: mx.argmax(lp, axis=-1).astype(mx.uint32),
+            logits_processors=[],
+            _token_context=[],
+            max_tokens=[200],
+            _num_tokens=[0],
+            _matchers=[SimpleNamespace(advance=lambda _tok: False)],
+        )
+        copied = bg._context_copy_drafts(batch, state, [compacted_tail[-1]])
+        assert copied == compacted_cont[:15]
+        assert state.context_copy.last_source == "session_suffix"
+
+        state.drafts = mx.array(copied, dtype=mx.uint32)
+        state.draft_lps = [mx.zeros((32,)) for _ in copied]
+        state.copy_drafts = True
+        vocab_sz = max(copied) + 50
+
+        def fake_backbone(_model, inputs, _cache, **_kwargs):
+            width = int(inputs.shape[1])
+            cache.offset += width
+            rows = []
+            for target in copied + [vocab_sz - 1]:
+                row = [-100.0] * vocab_sz
+                row[target] = 0.0
+                rows.append(row)
+            return mx.array([rows], dtype=mx.float32), mx.zeros((1, width, 8), dtype=mx.float32), None
+
+        monkeypatch.setattr(bg, "_call_backbone", fake_backbone)
+        monkeypatch.setattr(bg, "_chain_rollback", lambda *_args: True)
+        monkeypatch.setattr(bg, "_chain_next_drafts", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(bg, "_clear_rollback", lambda _cache: None)
+
+        bg._run_verify_cycle_chain(batch, state)
+        repo_ngram.record_uid_cycle(
+            model, 55, source="repo", drafted=3, accepted=3, key_len=6, full_accept=True
+        )
+        repo_ngram.record_uid_cycle(model, 55, source="mtp", drafted=2, accepted=1)
+
+        summary = repo_ngram.finalize_uid_request_stats(
+            model, 55, completion_tokens=30, prompt_tokens=14, generation_duration=0.5
+        )
+        assert summary is not None
+        assert summary["session_suffix_cycles"] == 1
+        assert summary["session_suffix_drafted"] == 15
+        assert summary["session_suffix_accepted"] == 15
+        assert summary["session_suffix_full_accepts"] == 1
+        assert summary["session_suffix_accept_rate"] == 1.0
+        assert summary["session_suffix_token_share"] == 0.5
+        assert summary["delta_session_tok_per_cycle_vs_mtp"] == 14.0
+        assert summary["repo_ngram_accepted"] == 3
+        assert overlay.stats_dict()["accepted_tokens"] == 30
+    finally:
+        repo_ngram.release_uid(model, 55)
+        assert repo_ngram.get_uid_session_overlay(model, 55) is None
+
