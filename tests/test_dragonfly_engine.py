@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import inspect
+import re
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,13 +16,21 @@ from fastapi.testclient import TestClient
 import omlx
 from omlx.admin.auth import require_admin
 from omlx.admin.routes import router as admin_router
-from omlx.patches.mlx_lm_mtp import repo_ngram
+from omlx.api.openai_models import ChatCompletionRequest, CompletionRequest
+from omlx.engine.batched import BatchedEngine
+from omlx.engine.vlm import VLMBatchedEngine
+from omlx.model_settings import ModelSettings as PerModelSettings
+from omlx.patches.mlx_lm_mtp import repo_ngram, session_suffix
 from omlx.patches.mlx_lm_mtp.repo_ngram import (
     RepoNgramConfig,
     RepoNgramManager,
     RepoNgramTable,
     compute_vocab_key,
 )
+from omlx.patches.mlx_lm_mtp.session_suffix import SessionSuffixOverlayManager
+from omlx.request import Request, SamplingParams
+from omlx.scheduler import Scheduler, SchedulerConfig
+from omlx.settings import CompactionDraftSettings, GlobalSettings
 
 
 class _FakeTokenizer:
@@ -205,3 +215,300 @@ def test_analytics_summary_caches_unchanged_disk_snapshots(tmp_path):
         assert len(first["repos"]) == 1
         assert first["repos"][0]["repo_id"] == "repo-cache"
         assert second["repos"][0]["repo_id"] == "repo-cache"
+
+
+class _WordTokenizer:
+    vocab_size = 32000
+    name_or_path = "qwen4-compaction-test"
+
+    def __init__(self) -> None:
+        self.encoded_inputs: list[str] = []
+        self._vocab = {
+            "REDACTED": 9001,
+            "api_key": 9002,
+            "def": 101,
+            "verify_token": 102,
+            "return": 103,
+            "True": 104,
+            "session": 105,
+            "summary": 106,
+            "helper": 107,
+        }
+
+    def get_vocab(self):
+        return dict(self._vocab)
+
+    def encode(self, text: str, add_special_tokens: bool = False):
+        self.encoded_inputs.append(text)
+        tokens = []
+        for word in re.findall(r"[A-Za-z0-9_]+", text):
+            tokens.append(self._vocab.get(word, 200 + (sum(ord(c) for c in word) % 500)))
+        return tokens
+
+
+def _make_admin_client():
+    app = FastAPI()
+    app.include_router(admin_router)
+    app.dependency_overrides[require_admin] = lambda: True
+    return app
+
+
+def test_compaction_draft_settings_defaults_and_roundtrip(tmp_path: Path):
+    cfg = CompactionDraftSettings()
+    assert cfg.compaction_draft_enabled is False
+    assert cfg.compaction_draft_tier2_enabled is False
+    assert cfg.compaction_draft_scope == "session"
+    assert cfg.compaction_draft_session_ttl_s == 900.0
+    assert cfg.compaction_draft_max_disk_mb == 512
+    assert cfg.compaction_draft_idle_delay_s == 30.0
+    assert cfg.compaction_draft_min_gate_delta == 0.15
+
+    custom = CompactionDraftSettings(
+        compaction_draft_enabled=True,
+        compaction_draft_tier2_enabled=True,
+        compaction_draft_scope="repo",
+        compaction_draft_session_ttl_s=1800.0,
+        compaction_draft_max_disk_mb=256,
+        compaction_draft_idle_delay_s=45.0,
+        compaction_draft_min_gate_delta=0.25,
+    )
+    restored = CompactionDraftSettings.from_dict(custom.to_dict())
+    assert restored == custom
+
+    gs = GlobalSettings(base_path=tmp_path)
+    assert gs.compaction_draft.compaction_draft_enabled is False
+    gs.compaction_draft = custom
+    gs.save()
+    loaded = GlobalSettings.load(base_path=tmp_path)
+    assert loaded.compaction_draft == custom
+
+    ms = PerModelSettings(
+        compaction_draft_enabled=True,
+        compaction_draft_tier2_enabled=False,
+    )
+    ms_roundtrip = PerModelSettings.from_dict(ms.to_dict())
+    assert ms_roundtrip.compaction_draft_enabled is True
+    assert ms_roundtrip.compaction_draft_tier2_enabled is False
+
+
+def test_ngram_session_id_schema_and_engine_wiring():
+    chat_req = ChatCompletionRequest(
+        model="qwen4-test",
+        messages=[{"role": "user", "content": "hello"}],
+        ngram_repo_id="repo-x",
+        ngram_session_id="sess-abc-123",
+    )
+    assert chat_req.ngram_session_id == "sess-abc-123"
+
+    comp_req = CompletionRequest(
+        model="qwen4-test",
+        prompt="hello",
+        ngram_repo_id="repo-x",
+        ngram_session_id="sess-abc-123",
+    )
+    assert comp_req.ngram_session_id == "sess-abc-123"
+
+    sp = SamplingParams(ngram_repo_id="repo-x", ngram_session_id="sess-abc-123")
+    assert sp.ngram_session_id == "sess-abc-123"
+
+    for cls in (BatchedEngine, VLMBatchedEngine):
+        gen_src = inspect.getsource(cls.generate)
+        stream_src = inspect.getsource(cls.stream_generate)
+        assert "ngram_session_id=kwargs.get(\"ngram_session_id\")" in gen_src
+        assert "ngram_session_id=kwargs.get(\"ngram_session_id\")" in stream_src
+
+
+def test_compaction_endpoint_returns_403_when_disabled(tmp_path: Path):
+    gs = GlobalSettings(base_path=tmp_path)
+    gs.compaction_draft.compaction_draft_enabled = False
+    app = _make_admin_client()
+
+    with (
+        patch("omlx.admin.routes._get_global_settings", return_value=gs),
+        patch("omlx.admin.routes._get_settings_manager", return_value=None),
+        TestClient(app) as client,
+    ):
+        resp = client.post(
+            "/admin/api/draft/compaction",
+            json={
+                "repo_id": "repo-sec",
+                "session_id": "sess-1",
+                "spans": [{"text": "def verify_token(): return True"}],
+            },
+        )
+        assert resp.status_code == 403
+
+
+def test_compaction_endpoint_returns_409_on_vocab_mismatch(tmp_path: Path):
+    gs = GlobalSettings(base_path=tmp_path)
+    gs.compaction_draft.compaction_draft_enabled = True
+    tok = _WordTokenizer()
+    fake_pool = SimpleNamespace(
+        _entries={
+            "qwen4-test": SimpleNamespace(engine=SimpleNamespace(tokenizer=tok)),
+        }
+    )
+    app = _make_admin_client()
+
+    with (
+        patch("omlx.admin.routes._get_global_settings", return_value=gs),
+        patch("omlx.admin.routes._get_settings_manager", return_value=None),
+        patch("omlx.admin.routes._get_engine_pool", return_value=fake_pool),
+        TestClient(app) as client,
+    ):
+        resp = client.post(
+            "/admin/api/draft/compaction",
+            json={
+                "repo_id": "repo-sec",
+                "session_id": "sess-1",
+                "vocab_key": "wrong-vocab-key-000",
+                "spans": [{"text": "def verify_token(): return True"}],
+            },
+        )
+        assert resp.status_code == 409
+
+
+def test_compaction_endpoint_strips_redacted_markers_and_reports_stats(tmp_path: Path):
+    gs = GlobalSettings(base_path=tmp_path)
+    gs.compaction_draft.compaction_draft_enabled = True
+    gs.compaction_draft.compaction_draft_tier2_enabled = False
+    tok = _WordTokenizer()
+    expected_vk = compute_vocab_key(tok, tok.name_or_path)
+    fake_pool = SimpleNamespace(
+        _entries={
+            "qwen4-test": SimpleNamespace(engine=SimpleNamespace(tokenizer=tok)),
+        }
+    )
+    session_mgr = SessionSuffixOverlayManager()
+    app = _make_admin_client()
+
+    with (
+        patch("omlx.admin.routes._get_global_settings", return_value=gs),
+        patch("omlx.admin.routes._get_settings_manager", return_value=None),
+        patch("omlx.admin.routes._get_engine_pool", return_value=fake_pool),
+        patch.object(session_suffix, "get_session_suffix_manager", return_value=session_mgr),
+        patch.object(session_suffix, "DEFAULT_CACHE_DIR", tmp_path),
+        TestClient(app) as client,
+    ):
+        resp = client.post(
+            "/admin/api/draft/compaction",
+            json={
+                "repo_id": "repo-compact",
+                "session_id": "sess-42",
+                "vocab_key": expected_vk,
+                "spans": [
+                    {
+                        "text": "def verify_token(): [REDACTED:api_key] return True",
+                        "source_kind": "code",
+                        "weight": 2,
+                        "file_path_hash": "hash1",
+                    },
+                    {
+                        "text": "  [REDACTED:token]  ",
+                        "source_kind": "summary",
+                    },
+                ],
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "ok"
+        assert body["repo_id"] == "repo-compact"
+        assert body["session_id"] == "sess-42"
+        assert body["vocab_key"] == expected_vk
+        assert body["spans_ingested"] == 1
+        assert body["tokens_ingested"] > 0
+        assert body["overlay_tokens"] == body["tokens_ingested"]
+        assert body["active_overlays"] == 1
+
+        for raw in tok.encoded_inputs:
+            assert "REDACTED" not in raw
+            assert "api_key" not in raw
+
+        overlay = session_mgr.get("repo-compact", expected_vk, "sess-42")
+        assert overlay is not None
+        assert 9001 not in overlay._tokens
+        assert 9002 not in overlay._tokens
+        assert 101 in overlay._tokens
+
+        stats_resp = client.get("/admin/api/draft/compaction/stats")
+        assert stats_resp.status_code == 200
+        stats = stats_resp.json()
+        assert stats["enabled"] is True
+        assert stats["tier2_enabled"] is False
+        assert stats["scope"] == "session"
+        assert stats["active_overlays"] == 1
+        assert len(stats["overlays"]) == 1
+        assert stats["overlays"][0]["session_id"] == "sess-42"
+        assert stats["totals"]["total_tokens"] == body["tokens_ingested"]
+        assert stats["tier2"]["jobs_queued"] == 0
+
+
+def test_prewarm_with_session_id_and_scheduler_overlay_binding(tmp_path: Path):
+    gs = GlobalSettings(base_path=tmp_path)
+    gs.compaction_draft.compaction_draft_enabled = True
+    tok = _WordTokenizer()
+    expected_vk = compute_vocab_key(tok, tok.name_or_path)
+    fake_pool = SimpleNamespace(
+        _entries={
+            "qwen4-test": SimpleNamespace(engine=SimpleNamespace(tokenizer=tok)),
+        }
+    )
+    session_mgr = SessionSuffixOverlayManager()
+    ngram_mgr = RepoNgramManager()
+    app = _make_admin_client()
+
+    with (
+        patch("omlx.admin.routes._get_global_settings", return_value=gs),
+        patch("omlx.admin.routes._get_settings_manager", return_value=None),
+        patch("omlx.admin.routes._get_engine_pool", return_value=fake_pool),
+        patch.object(repo_ngram, "get_repo_ngram_manager", return_value=ngram_mgr),
+        patch.object(repo_ngram, "DEFAULT_CACHE_DIR", tmp_path),
+        patch.object(session_suffix, "get_session_suffix_manager", return_value=session_mgr),
+        patch.object(session_suffix, "DEFAULT_CACHE_DIR", tmp_path),
+        TestClient(app) as client,
+    ):
+        pw_resp = client.post(
+            "/admin/api/ngram/prewarm",
+            json={
+                "repo_id": "repo-prewarm",
+                "model": "qwen4-test",
+                "session_id": "sess-pw-1",
+                "ttl_s": 600.0,
+                "texts": ["def verify_token(): return True"],
+            },
+        )
+        assert pw_resp.status_code == 200
+        pw_data = pw_resp.json()
+        assert pw_data["session_id"] == "sess-pw-1"
+        assert pw_data["tokens_ingested"] > 0
+
+    fake_model = SimpleNamespace(name="dummy-model")
+    sched = Scheduler.__new__(Scheduler)
+    sched.model = fake_model
+    sched.tokenizer = tok
+    sched.config = SchedulerConfig(compaction_draft_enabled=True)
+
+    req = Request(
+        request_id="req-1",
+        prompt="hello",
+        prompt_token_ids=[1, 2, 3],
+        sampling_params=SamplingParams(
+            ngram_repo_id="repo-prewarm",
+            ngram_session_id="sess-pw-1",
+        ),
+    )
+
+    with (
+        patch.object(repo_ngram, "get_repo_ngram_manager", return_value=ngram_mgr),
+        patch.object(session_suffix, "get_session_suffix_manager", return_value=session_mgr),
+        patch("omlx.settings._global_settings", gs),
+    ):
+        sched._bind_repo_ngram_uid(req, 55)
+        try:
+            bound = repo_ngram.get_uid_session_overlay(fake_model, 55)
+            assert bound is not None
+            assert bound.session_id == "sess-pw-1"
+        finally:
+            sched._release_repo_ngram_uid(55, req)
+        assert repo_ngram.get_uid_session_overlay(fake_model, 55) is None
