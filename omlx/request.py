@@ -131,6 +131,7 @@ class SamplingParams:
     ngram_window: int = 0
     # Dynamic per-repo multi-order N-gram speculative drafting (opt-in via ngram_repo_id)
     ngram_repo_id: Optional[str] = None
+    ngram_session_id: Optional[str] = None
     ngram_min_n: int = 3
     ngram_max_n: int = 8
     ngram_max_continuation: int = 15

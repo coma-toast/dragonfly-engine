@@ -2741,6 +2741,10 @@ class VLMBatchedEngine(BaseEngine):
             else SchedulerConfig()
         )
         scheduler_config.moe_offload_active = bool(moe_offload_wrapped)
+        if self._model_settings is not None:
+            scheduler_config.compaction_draft_model_override = getattr(
+                self._model_settings, "compaction_draft_enabled", None
+            )
 
         engine_config = EngineConfig(
             model_name=self._model_name,
@@ -5283,6 +5287,7 @@ class VLMBatchedEngine(BaseEngine):
             no_repeat_ngram_size=kwargs.get("no_repeat_ngram_size", 0),
             ngram_window=kwargs.get("ngram_window", 0),
             ngram_repo_id=kwargs.get("ngram_repo_id"),
+            ngram_session_id=kwargs.get("ngram_session_id"),
             ngram_min_n=kwargs.get("ngram_min_n", 3),
             ngram_max_n=kwargs.get("ngram_max_n", 8),
             ngram_max_continuation=kwargs.get("ngram_max_continuation", 15),
@@ -5420,6 +5425,7 @@ class VLMBatchedEngine(BaseEngine):
             no_repeat_ngram_size=kwargs.get("no_repeat_ngram_size", 0),
             ngram_window=kwargs.get("ngram_window", 0),
             ngram_repo_id=kwargs.get("ngram_repo_id"),
+            ngram_session_id=kwargs.get("ngram_session_id"),
             ngram_min_n=kwargs.get("ngram_min_n", 3),
             ngram_max_n=kwargs.get("ngram_max_n", 8),
             ngram_max_continuation=kwargs.get("ngram_max_continuation", 15),

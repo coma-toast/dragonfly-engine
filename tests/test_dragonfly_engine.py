@@ -387,7 +387,7 @@ def test_compaction_endpoint_strips_redacted_markers_and_reports_stats(tmp_path:
         patch("omlx.admin.routes._get_settings_manager", return_value=None),
         patch("omlx.admin.routes._get_engine_pool", return_value=fake_pool),
         patch.object(session_suffix, "get_session_suffix_manager", return_value=session_mgr),
-        patch.object(session_suffix, "DEFAULT_CACHE_DIR", tmp_path),
+        patch.object(session_suffix, "DEFAULT_SESSION_CACHE_DIR", tmp_path),
         TestClient(app) as client,
     ):
         resp = client.post(
@@ -465,7 +465,7 @@ def test_prewarm_with_session_id_and_scheduler_overlay_binding(tmp_path: Path):
         patch.object(repo_ngram, "get_repo_ngram_manager", return_value=ngram_mgr),
         patch.object(repo_ngram, "DEFAULT_CACHE_DIR", tmp_path),
         patch.object(session_suffix, "get_session_suffix_manager", return_value=session_mgr),
-        patch.object(session_suffix, "DEFAULT_CACHE_DIR", tmp_path),
+        patch.object(session_suffix, "DEFAULT_SESSION_CACHE_DIR", tmp_path),
         TestClient(app) as client,
     ):
         pw_resp = client.post(
@@ -512,3 +512,60 @@ def test_prewarm_with_session_id_and_scheduler_overlay_binding(tmp_path: Path):
         finally:
             sched._release_repo_ngram_uid(55, req)
         assert repo_ngram.get_uid_session_overlay(fake_model, 55) is None
+
+
+def test_global_settings_api_compaction_draft_and_repo_scope(tmp_path: Path):
+    gs = GlobalSettings(base_path=tmp_path)
+    app = _make_admin_client()
+    tok = _WordTokenizer()
+    expected_vk = compute_vocab_key(tok, tok.name_or_path)
+    fake_pool = SimpleNamespace(
+        _entries={
+            "qwen4-test": SimpleNamespace(engine=SimpleNamespace(tokenizer=tok)),
+        }
+    )
+    session_mgr = SessionSuffixOverlayManager()
+
+    with (
+        patch("omlx.admin.routes._get_global_settings", return_value=gs),
+        patch("omlx.admin.routes._get_settings_manager", return_value=None),
+        patch("omlx.admin.routes._get_engine_pool", return_value=fake_pool),
+        patch.object(session_suffix, "get_session_suffix_manager", return_value=session_mgr),
+        patch.object(session_suffix, "DEFAULT_SESSION_CACHE_DIR", tmp_path),
+        TestClient(app) as client,
+    ):
+        get_resp = client.get("/admin/api/global-settings")
+        assert get_resp.status_code == 200
+        assert get_resp.json()["compaction_draft"]["compaction_draft_enabled"] is False
+
+        post_resp = client.post(
+            "/admin/api/global-settings",
+            json={
+                "compaction_draft_enabled": True,
+                "compaction_draft_tier2_enabled": True,
+                "compaction_draft_scope": "repo",
+                "compaction_draft_session_ttl_s": 1200.0,
+                "compaction_draft_max_disk_mb": 256,
+                "compaction_draft_idle_delay_s": 15.0,
+                "compaction_draft_min_gate_delta": 0.2,
+            },
+        )
+        assert post_resp.status_code == 200
+        assert gs.compaction_draft.compaction_draft_enabled is True
+        assert gs.compaction_draft.compaction_draft_scope == "repo"
+        reloaded = GlobalSettings.load(base_path=tmp_path)
+        assert reloaded.compaction_draft.compaction_draft_enabled is True
+        assert reloaded.compaction_draft.compaction_draft_scope == "repo"
+        assert reloaded.compaction_draft.compaction_draft_max_disk_mb == 256
+
+        compact_resp = client.post(
+            "/admin/api/draft/compaction",
+            json={
+                "repo_id": "repo-shared",
+                "session_id": "ignored-in-repo-scope",
+                "spans": [{"text": "def verify_token(): return True"}],
+            },
+        )
+        assert compact_resp.status_code == 200
+        assert compact_resp.json()["session_id"] == "__repo__"
+        assert session_mgr.get("repo-shared", expected_vk, "__repo__") is not None

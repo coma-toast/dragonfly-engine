@@ -94,6 +94,8 @@ MODEL_SPECIFIC_PROFILE_FIELDS = (
     "lora_adapter",
     "loopcd_enabled",
     "loopcd_skip_thinking",
+    "compaction_draft_enabled",
+    "compaction_draft_tier2_enabled",
 )
 
 # Excluded — never stored in a profile or template.
