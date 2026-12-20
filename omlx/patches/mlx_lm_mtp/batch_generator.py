@@ -4924,6 +4924,11 @@ def _context_copy_drafts(
         cap = _max_verify_rows(gen_batch.model)
         uids = getattr(gen_batch, "uids", None)
         repo_table = _repo_ngram.get_uid_table(gen_batch.model, uids[0]) if uids else None
+        session_overlay = (
+            _repo_ngram.get_uid_session_overlay(gen_batch.model, uids[0])
+            if uids
+            else None
+        )
         adaptive_repo_draft = (
             bool(getattr(getattr(repo_table, "config", None), "adaptive_draft", True))
             if repo_table is not None
@@ -4939,6 +4944,7 @@ def _context_copy_drafts(
                 _drafter_for(gen_batch.model), "wide_after_one_window", False
             ),
             repo_table=repo_table,
+            session_overlay=session_overlay,
             skip_initial_repo_ingest=repo_table is not None,
             adaptive_repo_draft=adaptive_repo_draft,
         )
@@ -4952,7 +4958,7 @@ def _context_copy_drafts(
         # Copies verify in DSpark's window sizes, and only a copy that fills
         # the block replaces it: DSpark already drafts repeated text accurately.
         block = state.depth
-    has_repo = copier._repo_table is not None
+    has_repo = (copier._repo_table is not None) or (copier._session_overlay is not None)
     if block is None:
         copied = copier.propose(room)
     elif copier.wide_window:
@@ -5411,6 +5417,16 @@ def _run_verify_cycle_chain(
                 accepted=m,
                 key_len=key_len,
                 full_accept=full_acc,
+            )
+        elif copy_source == "session_suffix":
+            _repo_ngram.record_uid_cycle(
+                gen_batch.model,
+                uid,
+                source="session_suffix",
+                drafted=k,
+                accepted=m,
+                key_len=getattr(state.context_copy, "last_session_match_len", None),
+                full_accept=(k > 0 and m == k),
             )
         else:
             _repo_ngram.record_uid_cycle(

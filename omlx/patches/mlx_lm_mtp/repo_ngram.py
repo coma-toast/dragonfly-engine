@@ -1923,6 +1923,10 @@ class UidRequestStats:
     repo_ngram_drafted: int = 0
     repo_ngram_accepted: int = 0
     repo_ngram_full_accepts: int = 0
+    session_suffix_cycles: int = 0
+    session_suffix_drafted: int = 0
+    session_suffix_accepted: int = 0
+    session_suffix_full_accepts: int = 0
     context_copy_cycles: int = 0
     context_copy_drafted: int = 0
     context_copy_accepted: int = 0
@@ -1948,6 +1952,7 @@ class UidRequestStats:
 _MANAGER = RepoNgramManager()
 _UID_LOCK = threading.RLock()
 _UID_TABLES: Dict[Tuple[int, Any], RepoNgramTable] = {}
+_UID_SESSION_OVERLAYS: Dict[Tuple[int, Any], Any] = {}
 _UID_REQ_STATS: Dict[Tuple[int, Any], UidRequestStats] = {}
 
 
@@ -1980,6 +1985,26 @@ def get_uid_table(model: Any, uid: Any) -> Optional[RepoNgramTable]:
         return None
     with _UID_LOCK:
         return _UID_TABLES.get((_canonical_model_id(model), uid))
+
+
+def bind_uid_session_overlay(model: Any, uid: Any, overlay: Any) -> None:
+    if model is None or uid is None or overlay is None:
+        return
+    key = (_canonical_model_id(model), uid)
+    with _UID_LOCK:
+        _UID_SESSION_OVERLAYS[key] = overlay
+        if key not in _UID_REQ_STATS:
+            _UID_REQ_STATS[key] = UidRequestStats(
+                repo_id=getattr(overlay, "repo_id", "") or "",
+                vocab_key=getattr(overlay, "vocab_key", "") or "",
+            )
+
+
+def get_uid_session_overlay(model: Any, uid: Any) -> Optional[Any]:
+    if model is None or uid is None:
+        return None
+    with _UID_LOCK:
+        return _UID_SESSION_OVERLAYS.get((_canonical_model_id(model), uid))
 
 
 def record_uid_cycle(
@@ -2023,6 +2048,12 @@ def record_uid_cycle(
                     ob["hits"] += 1
                 ob["drafted"] += drafted_i
                 ob["accepted"] += accepted_i
+        elif source == "session_suffix":
+            stats.session_suffix_cycles += 1
+            stats.session_suffix_drafted += drafted_i
+            stats.session_suffix_accepted += accepted_i
+            if full_accept or (drafted_i > 0 and accepted_i >= drafted_i):
+                stats.session_suffix_full_accepts += 1
         elif source == "context":
             stats.context_copy_cycles += 1
             stats.context_copy_drafted += drafted_i
@@ -2143,6 +2174,25 @@ def finalize_uid_request_stats(
             if comparable
             else 0.0
         )
+        session_accept_rate = (
+            stats.session_suffix_accepted / stats.session_suffix_drafted
+            if stats.session_suffix_drafted > 0
+            else 0.0
+        )
+        session_token_share = (
+            min(1.0, stats.session_suffix_accepted / comp_i) if comp_i > 0 else 0.0
+        )
+        session_avg = (
+            stats.session_suffix_accepted / stats.session_suffix_cycles
+            if stats.session_suffix_cycles > 0
+            else 0.0
+        )
+        session_comparable = (
+            stats.session_suffix_cycles > 0 and stats.mtp_head_cycles > 0
+        )
+        delta_session_vs_mtp = (
+            round(session_avg - mtp_avg, 3) if session_comparable else 0.0
+        )
         summary: Dict[str, Any] = {
             "repo_id": stats.repo_id,
             "vocab_key": stats.vocab_key,
@@ -2171,6 +2221,13 @@ def finalize_uid_request_stats(
             "repo_ngram_accept_rate": round(accept_rate, 4),
             "repo_ngram_token_share": round(token_share, 4),
             "repo_ngram_avg_per_cycle": round(repo_avg, 2),
+            "session_suffix_cycles": stats.session_suffix_cycles,
+            "session_suffix_drafted": stats.session_suffix_drafted,
+            "session_suffix_accepted": stats.session_suffix_accepted,
+            "session_suffix_full_accepts": stats.session_suffix_full_accepts,
+            "session_suffix_accept_rate": round(session_accept_rate, 4),
+            "session_suffix_token_share": round(session_token_share, 4),
+            "delta_session_tok_per_cycle_vs_mtp": delta_session_vs_mtp,
             "context_copy_cycles": stats.context_copy_cycles,
             "context_copy_drafted": stats.context_copy_drafted,
             "context_copy_accepted": stats.context_copy_accepted,
@@ -2198,6 +2255,7 @@ def release_uid(model: Any, uid: Any) -> Optional[RepoNgramTable]:
     key = (_canonical_model_id(model), uid)
     with _UID_LOCK:
         _UID_REQ_STATS.pop(key, None)
+        _UID_SESSION_OVERLAYS.pop(key, None)
         return _UID_TABLES.pop(key, None)
 
 
@@ -2208,6 +2266,8 @@ def release_model(model: Any) -> None:
     with _UID_LOCK:
         for key in [k for k in _UID_TABLES if k[0] == model_key]:
             _UID_TABLES.pop(key, None)
+        for key in [k for k in _UID_SESSION_OVERLAYS if k[0] == model_key]:
+            _UID_SESSION_OVERLAYS.pop(key, None)
         for key in [k for k in _UID_REQ_STATS if k[0] == model_key]:
             _UID_REQ_STATS.pop(key, None)
 

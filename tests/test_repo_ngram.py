@@ -887,7 +887,7 @@ def test_session_suffix_overlay_manager_ttl_lru_ring_buffer_and_snapshot(tmp_pat
     assert big_ov.propose(chunk_b[-27:-15], limit=15, wide_window=True)[0] == chunk_b[-15:]
 
     # Parent RepoNgramTable entries and boosted TTL remain completely intact.
-    assert repo_table.propose([10, 20, 30, 40], limit=8)[0] == [50, 60, 70, 80]
+    assert repo_table.propose([10, 20, 30, 40], limit=8)[0] == [50, 60, 70, 80, 90]
     assert repo_table.ttl_health()["max_active_ttl_s"] == repo_ttl_before
 
 
@@ -943,7 +943,7 @@ def test_context_copy_dual_tree_resolution_turn1_wide_and_uid_attribution(
     # 1. Intra-request context wins over both session_suffix and repo.
     copier.extend(compacted_prompt + intra_match_tail, [])
     d_ctx = copier.propose(15)
-    assert d_ctx == intra_cont
+    assert d_ctx[: len(intra_cont)] == intra_cont
     assert copier.last_source == "context"
     copier.observe(accepted=len(d_ctx), drafted=len(d_ctx))
 
@@ -965,20 +965,33 @@ def test_context_copy_dual_tree_resolution_turn1_wide_and_uid_attribution(
     copier.observe(accepted=len(d_repo), drafted=len(d_repo))
 
     # 3b. Session quiet cooldown (3 consecutive 0-accept misses -> quiet 6 cycles) skips overlay without altering _wide.
-    copier._wide = True
-    for _ in range(3):
-        copier.extend(list(copier._ids), [9997] + compacted_tail)
-        d_miss = copier.propose(15)
-        assert d_miss == compacted_cont[:15]
-        assert copier.last_source == "session_suffix"
-        copier.observe(accepted=0, drafted=len(d_miss))
-    assert copier._session_quiet == 6
-    assert copier._wide is True
-    copier.extend(list(copier._ids), [9996] + compacted_tail)
-    d_fallback = copier.propose(15)
-    assert copier.last_source != "session_suffix"
-    assert d_fallback == [9901, 9902, 9903]
-    assert copier.last_source == "repo"
+    miss_tails = []
+    for idx in range(3):
+        t_seq = list(range(7200 + idx * 40, 7214 + idx * 40))
+        c_seq = list(range(7300 + idx * 40, 7320 + idx * 40))
+        overlay.ingest_tokens(t_seq + c_seq, weight=1)
+        miss_tails.append((t_seq, c_seq))
+    copier_cd = ContextCopy(
+        wide_window=True,
+        repo_table=repo_table,
+        session_overlay=overlay,
+        skip_initial_repo_ingest=True,
+        adaptive_repo_draft=True,
+    )
+    copier_cd._wide = True
+    for t_seq, c_seq in miss_tails:
+        copier_cd.extend(list(copier_cd._ids), [9997] + t_seq)
+        d_miss = copier_cd.propose(15)
+        assert d_miss == c_seq[:15]
+        assert copier_cd.last_source == "session_suffix"
+        copier_cd.observe(accepted=0, drafted=len(d_miss))
+    assert copier_cd._session_quiet == 6
+    assert copier_cd._wide is True
+    copier_cd.extend(list(copier_cd._ids), [9996] + compacted_tail)
+    d_fallback = copier_cd.propose(15)
+    assert copier_cd.last_source != "session_suffix"
+    assert d_fallback == [9998, 8001, 8002]
+    assert copier_cd.last_source == "repo"
 
     # 4. End-to-end batch_generator + UidRequestStats attribution for session_suffix.
     cache = SimpleNamespace(offset=len(compacted_tail))

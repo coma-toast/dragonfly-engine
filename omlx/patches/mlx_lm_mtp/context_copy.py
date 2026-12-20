@@ -70,6 +70,7 @@ class ContextCopy:
         *,
         wide_after_one_window: bool = False,
         repo_table: Optional[Any] = None,
+        session_overlay: Optional[Any] = None,
         skip_initial_repo_ingest: bool = False,
         adaptive_repo_draft: bool = False,
     ) -> None:
@@ -77,10 +78,12 @@ class ContextCopy:
         self._wide_window = wide_window
         self._wide_match = MAX_COPY + 1 if wide_after_one_window else _MAX_MATCH
         self._repo_table = repo_table
+        self._session_overlay = session_overlay
         self._skip_initial_repo_ingest = skip_initial_repo_ingest
         self._adaptive_repo_draft = adaptive_repo_draft and repo_table is not None
         self._last_source: Optional[str] = None
         self._last_repo_match: Optional[tuple] = None
+        self._last_session_match_len: Optional[int] = None
         self._last_min_block: Optional[int] = None
         self._last_adaptive_event: Optional[str] = None
         self._ids: List[int] = []
@@ -90,6 +93,8 @@ class ContextCopy:
         self._misses = 0
         self._quiet = 0
         self._wide = False
+        self._session_misses = 0
+        self._session_quiet = 0
         self._prompt_tokens = 0
         self._generated_tokens = 0
         self._repo_streak = 0
@@ -118,6 +123,12 @@ class ContextCopy:
     def last_repo_key_len(self) -> Optional[int]:
         if self._last_source == "repo" and self._last_repo_match is not None:
             return len(self._last_repo_match[0])
+        return None
+
+    @property
+    def last_session_match_len(self) -> Optional[int]:
+        if self._last_source == "session_suffix":
+            return self._last_session_match_len
         return None
 
     @property
@@ -264,6 +275,7 @@ class ContextCopy:
         """
         self._last_source = None
         self._last_repo_match = None
+        self._last_session_match_len = None
         self._last_min_block = None
         self._last_adaptive_event = None
         if self._quiet:
@@ -308,6 +320,22 @@ class ContextCopy:
                 if len(copied) >= _MIN_COPY:
                     self._last_source = "context"
                     return copied
+
+        if self._session_overlay is not None:
+            if self._session_quiet > 0:
+                self._session_quiet -= 1
+            else:
+                drafts, match_len = self._session_overlay.propose(
+                    ids,
+                    limit,
+                    wide_window=self._wide_window,
+                    wide_limit=wide_limit,
+                    min_block=min_block,
+                )
+                if len(drafts) >= _MIN_COPY:
+                    self._last_source = "session_suffix"
+                    self._last_session_match_len = match_len
+                    return drafts
 
         if self._repo_table is not None:
             if self._adaptive_repo_draft:
@@ -381,6 +409,21 @@ class ContextCopy:
         """Allow a wide copy after one accepted whole; pause copies after
         several rounds whose first token missed."""
         last_source = self._last_source
+        if last_source == "session_suffix" and self._session_overlay is not None:
+            self._session_overlay.observe_hit(accepted, drafted)
+            if accepted > 0:
+                self._session_misses = 0
+            else:
+                self._session_misses += 1
+                if self._session_misses >= 3:
+                    self._session_misses = 0
+                    self._session_quiet = 6
+            self._last_source = None
+            self._last_repo_match = None
+            self._last_session_match_len = None
+            self._last_min_block = None
+            self._last_adaptive_event = None
+            return
         if (
             last_source == "repo"
             and self._last_repo_match is not None
@@ -435,6 +478,7 @@ class ContextCopy:
                     self._max_repo_streak = self._repo_streak
         self._last_source = None
         self._last_repo_match = None
+        self._last_session_match_len = None
         self._last_min_block = None
         self._last_adaptive_event = None
 
