@@ -1081,7 +1081,7 @@ def _run_live_arm(
                 json={
                     "model": model_id,
                     "messages": list(case.messages),
-                    "max_tokens": 256,
+                    "max_tokens": 512,
                     "temperature": 0.0,
                     "stream": False,
                     "chat_template_kwargs": {"enable_thinking": False},

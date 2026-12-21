@@ -9398,7 +9398,10 @@ async def get_kv_index_stats(
     """Return KV HashMap Index configuration and telemetry counters."""
     global_settings = _get_global_settings()
     cache_settings = global_settings.cache if global_settings is not None else None
-    return get_kv_index_runtime().stats(cache_settings, repo_id=repo_id)
+    base_path = global_settings.base_path if global_settings is not None else None
+    return get_kv_index_runtime(base_path=base_path).stats(
+        cache_settings, repo_id=repo_id
+    )
 
 
 @router.post("/api/cache/kv-index/invalidate")
@@ -9407,7 +9410,9 @@ async def invalidate_kv_index(
     is_admin: bool = Depends(require_admin),
 ):
     """Invalidate matching KV HashMap Index entries."""
-    return get_kv_index_runtime().invalidate(
+    global_settings = _get_global_settings()
+    base_path = global_settings.base_path if global_settings is not None else None
+    return get_kv_index_runtime(base_path=base_path).invalidate(
         key=payload.key,
         file_path=payload.file_path,
         session_id=payload.session_id,

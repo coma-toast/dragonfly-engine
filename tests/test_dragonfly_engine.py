@@ -15,6 +15,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import omlx
+from omlx import server as omlx_server
+from omlx.adapter.gemma4 import extract_gemma4_messages
 from omlx.admin.auth import require_admin
 from omlx.admin.routes import router as admin_router
 from omlx.api.openai_models import ChatCompletionRequest, CompletionRequest
@@ -30,6 +32,7 @@ from omlx.cache.kv_index_runtime import (
     canonicalize_stateless_messages,
     execute_kv_lookup_tool_calls,
     expand_inline_markers,
+    get_kv_index_runtime,
     kv_lookup_tool_schema,
     set_kv_index_runtime,
 )
@@ -1072,6 +1075,7 @@ def test_kv_lookup_multihop_server_tool_loop_and_gemma4_dict_args(tmp_path: Path
             return " ".join(str(m.get("content") or "") for m in messages)
 
     seen_messages: list[list[dict]] = []
+    seen_request_ids: list[str | None] = []
     hop_keys = [
         "sha256:hop1000000000001",
         "sha256:hop2000000000002",
@@ -1098,12 +1102,13 @@ def test_kv_lookup_multihop_server_tool_loop_and_gemma4_dict_args(tmp_path: Path
         def count_chat_tokens(self, *_args, **_kwargs):
             return 16
 
-        async def chat(self, messages, **_kwargs):
+        async def chat(self, messages, **kwargs):
             seen_messages.append([dict(m) for m in messages])
+            seen_request_ids.append(kwargs.get("_request_id"))
             hop_idx = len(seen_messages) - 1
             if hop_idx < len(hop_keys):
                 return GenerationOutput(
-                    text="",
+                    text="Checking next hop" if hop_idx == 0 else "",
                     finish_reason="tool_calls",
                     prompt_tokens=32 + hop_idx * 8,
                     completion_tokens=10,
@@ -1164,9 +1169,13 @@ def test_kv_lookup_multihop_server_tool_loop_and_gemma4_dict_args(tmp_path: Path
             body = resp.json()
             assert body["choices"][0]["message"]["content"] == "FINAL_NEEDLE"
             assert len(seen_messages) == 4
+            assert len(seen_request_ids) == 4
+            assert all(isinstance(rid, str) and rid for rid in seen_request_ids)
+            assert len(set(seen_request_ids)) == 4
             for hop_num in range(1, 4):
                 assistant_msg = seen_messages[hop_num][-2]
                 assert assistant_msg["role"] == "assistant"
+                assert assistant_msg["content"] == ""
                 args = assistant_msg["tool_calls"][0]["function"]["arguments"]
                 assert isinstance(args, dict)
                 assert args == {"keys": [hop_keys[hop_num - 1]]}
@@ -1175,3 +1184,77 @@ def test_kv_lookup_multihop_server_tool_loop_and_gemma4_dict_args(tmp_path: Path
         omlx_server._server_state.engine_pool = prev_pool
         set_kv_index_runtime(None)
         index.close()
+
+
+def test_gemma4_tool_responses_deflation_and_runtime_base_path(tmp_path: Path):
+    raw_messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Read file 1"},
+        {"role": "assistant", "content": "Checking file 1"},
+        {"role": "tool", "name": "read_mod_1", "content": "alpha_body " * 160},
+        {"role": "user", "content": "Read file 2"},
+        {"role": "assistant", "content": "Checking file 2"},
+        {"role": "tool", "name": "read_mod_2", "content": "beta_body " * 160},
+        {"role": "user", "content": "Read file 3"},
+        {"role": "assistant", "content": "Checking file 3"},
+        {"role": "tool", "name": "read_mod_3", "content": "gamma_body " * 160},
+        {"role": "user", "content": "Read file 4"},
+        {"role": "assistant", "content": "Checking file 4"},
+        {"role": "tool", "name": "read_mod_4", "content": "delta_body " * 160},
+    ]
+    gemma_messages = extract_gemma4_messages(
+        raw_messages, consolidate_system_messages=False
+    )
+    extracted_names = [
+        item["name"]
+        for msg in gemma_messages
+        for item in (msg.get("tool_responses") or [])
+    ]
+    assert extracted_names == ["read_mod_1", "read_mod_2", "read_mod_3", "read_mod_4"]
+
+    set_kv_index_runtime(None)
+    try:
+        runtime = get_kv_index_runtime(base_path=tmp_path)
+        first = canonicalize_stateless_messages(
+            gemma_messages,
+            index=runtime.index,
+            active_tail_turns=2,
+            min_deflate_tokens=64,
+            enabled=True,
+            session_id="sess-gemma4",
+        )
+        assert first.deflated_count == 2
+        assert first.tokens_saved > 0
+        expected_db = tmp_path / "cache" / "kv_index.db"
+        assert expected_db.exists()
+
+        responses = [
+            item["response"]
+            for msg in first.messages
+            for item in (msg.get("tool_responses") or [])
+        ]
+        assert responses[0].startswith("[kv:sha256:")
+        assert "read_mod_1" in responses[0]
+        assert responses[1].startswith("[kv:sha256:")
+        assert "read_mod_2" in responses[1]
+        assert responses[2] == ("gamma_body " * 160).strip()
+        assert responses[3] == ("delta_body " * 160).strip()
+
+        repeat = canonicalize_stateless_messages(
+            first.messages,
+            index=runtime.index,
+            active_tail_turns=2,
+            min_deflate_tokens=64,
+            enabled=True,
+            session_id="sess-gemma4",
+        )
+        assert repeat.deflated_count == 0
+        repeat_responses = [
+            item["response"]
+            for msg in repeat.messages
+            for item in (msg.get("tool_responses") or [])
+        ]
+        assert repeat_responses == responses
+        runtime.index.close()
+    finally:
+        set_kv_index_runtime(None)

@@ -2314,7 +2314,8 @@ def _apply_kv_index_preprocess(
 ) -> list[dict]:
     if not kv_cfg.enabled:
         return messages
-    runtime = get_kv_index_runtime()
+    gs = _server_state.global_settings
+    runtime = get_kv_index_runtime(base_path=gs.base_path if gs is not None else None)
     canon = canonicalize_stateless_messages(
         messages,
         index=runtime.index,
@@ -2349,7 +2350,8 @@ def _build_kv_lookup_followup(
     project_path: str,
     session_id: str,
 ) -> tuple[list[dict], dict]:
-    runtime = get_kv_index_runtime()
+    gs = _server_state.global_settings
+    runtime = get_kv_index_runtime(base_path=gs.base_path if gs is not None else None)
     lookup_msgs = execute_kv_lookup_tool_calls(
         tool_calls,
         resolver=runtime.resolver,
@@ -2385,17 +2387,20 @@ def _build_kv_lookup_followup(
                 "function": fn_copy,
             }
         serialized_calls.append(raw_call)
+    is_gemma = "gemma" in (resolved_model or "").lower()
     followup_messages = [
         *base_messages,
         {
             "role": "assistant",
-            "content": cleaned_text or "",
+            "content": "" if is_gemma else (cleaned_text or ""),
             "tool_calls": serialized_calls,
         },
         *lookup_msgs,
     ]
     followup_kwargs = dict(base_kwargs)
     followup_kwargs.pop("_prepared_prompt", None)
+    if "_request_id" in followup_kwargs:
+        followup_kwargs["_request_id"] = str(uuid.uuid4())
     return followup_messages, followup_kwargs
 
 

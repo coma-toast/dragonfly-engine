@@ -57,7 +57,11 @@ def _default_token_count(text: str) -> int:
 
 def _extract_label(msg: dict[str, object], clean_text: str) -> str:
     raw_name = msg.get("name")
-    if isinstance(raw_name, str) and raw_name.strip():
+    if (
+        isinstance(raw_name, str)
+        and raw_name.strip()
+        and raw_name.strip().lower() != "unknown"
+    ):
         return raw_name.strip()[:48]
     for line in clean_text.splitlines():
         stripped = line.strip()
@@ -289,11 +293,26 @@ def canonicalize_stateless_messages(
             stub_keys=(),
         )
 
-    tool_entries: list[tuple[int, str, str]] = []
+    tool_entries: list[tuple[int, int | None, str, str, dict[str, object]]] = []
     for idx, msg in enumerate(messages):
         payload = _extract_tool_payload(msg)
         if payload is not None:
-            tool_entries.append((idx, payload[0], payload[1]))
+            tool_entries.append((idx, None, payload[0], payload[1], msg))
+            continue
+        if msg.get("role") == "assistant" and isinstance(
+            msg.get("tool_responses"), list
+        ):
+            for tr_idx, item in enumerate(msg["tool_responses"]):
+                if not isinstance(item, dict) or "response" not in item:
+                    continue
+                resp = item["response"]
+                if isinstance(resp, str):
+                    raw_resp = resp
+                elif isinstance(resp, (dict, list)):
+                    raw_resp = json.dumps(resp, ensure_ascii=False)
+                else:
+                    continue
+                tool_entries.append((idx, tr_idx, "", raw_resp, item))
     if active_tail_turns > 0:
         older_entries = tool_entries[:-active_tail_turns]
     else:
@@ -312,8 +331,7 @@ def canonicalize_stateless_messages(
     tokens_saved = 0
     stub_keys: list[str] = []
 
-    for idx, prefix, raw_content in older_entries:
-        msg = messages[idx]
+    for idx, tr_idx, prefix, raw_content, label_carrier in older_entries:
         if _EXISTING_KV_STUB_RE.fullmatch(raw_content.strip()):
             continue
         clean_text, was_redacted = redact_secrets(raw_content)
@@ -321,7 +339,7 @@ def canonicalize_stateless_messages(
         if token_count <= min_deflate_tokens:
             continue
         key = make_chunk_key(clean_text)
-        label = _extract_label(msg, clean_text)
+        label = _extract_label(label_carrier, clean_text)
         stub = format_summary_stub(
             key,
             label,
@@ -353,7 +371,13 @@ def canonicalize_stateless_messages(
         index.put(entry, raw_text=clean_text, path_a=True)
         if updated is None:
             updated = list(messages)
-        updated[idx] = {**msg, "content": f"{prefix}{stub}"}
+        if tr_idx is None:
+            updated[idx] = {**updated[idx], "content": f"{prefix}{stub}"}
+        else:
+            cur_msg = updated[idx]
+            tr_list = list(cur_msg["tool_responses"])
+            tr_list[tr_idx] = {**tr_list[tr_idx], "response": stub}
+            updated[idx] = {**cur_msg, "tool_responses": tr_list}
         deflated_count += 1
         tokens_saved += saved
         stub_keys.append(key)
@@ -643,12 +667,19 @@ _runtime_lock = threading.Lock()
 _default_runtime: KVIndexRuntime | None = None
 
 
-def get_kv_index_runtime() -> KVIndexRuntime:
+def get_kv_index_runtime(base_path: Path | None = None) -> KVIndexRuntime:
     """Return the process-wide KVIndexRuntime singleton."""
     global _default_runtime
     with _runtime_lock:
         if _default_runtime is None:
-            _default_runtime = KVIndexRuntime()
+            if base_path is not None:
+                cache_dir = Path(base_path) / "cache"
+                _default_runtime = KVIndexRuntime(
+                    db_path=cache_dir / "kv_index.db",
+                    blob_dir=cache_dir / "kv_index_blobs",
+                )
+            else:
+                _default_runtime = KVIndexRuntime()
         return _default_runtime
 
 
