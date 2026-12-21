@@ -774,13 +774,25 @@ class KVHashMapIndex:
                     matches.append(entry_key)
             return self._delete_keys(matches)
 
-    def stats(self) -> dict[str, object]:
+    def stats(self, *, repo_id: str = "") -> dict[str, object]:
         """Return current index size, byte usage, and hit/miss/eviction counters."""
         with self._lock:
+            if repo_id:
+                entries = [
+                    entry
+                    for entry in self._entries.values()
+                    if entry.project_path == repo_id
+                    or entry.key.startswith(f"sym:{repo_id}:")
+                ]
+                entry_count = len(entries)
+                meta_bytes = sum(self._entry_bytes.get(entry.key, 0) for entry in entries)
+            else:
+                entry_count = len(self._entries)
+                meta_bytes = self._total_meta_bytes
             return {
                 "enabled": self._enabled,
-                "entries": len(self._entries),
-                "meta_bytes": self._total_meta_bytes,
+                "entries": entry_count,
+                "meta_bytes": meta_bytes,
                 "max_entries": self._max_entries,
                 "max_meta_bytes": self._max_meta_bytes,
                 "hits": self._hits,

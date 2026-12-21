@@ -222,6 +222,16 @@ from .api.utils import (
     cache_reasoning_output,
     uses_native_reasoning_content,
 )
+from .cache.kv_index_runtime import (
+    ResolvedKVIndexSettings,
+    append_kv_lookup_tool,
+    canonicalize_stateless_messages,
+    execute_kv_lookup_tool_calls,
+    expand_inline_markers,
+    get_kv_index_runtime,
+    is_kv_lookup_only_tool_calls,
+    resolve_kv_index_settings,
+)
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, VLMBatchedEngine
 from .engine.distributed import DistributedInferenceError
 from .engine.vlm import MINIMAX_M3_MODEL_TYPES, _apply_qwen4_moe_reasoning_mode
@@ -2284,6 +2294,83 @@ def _specprefill_kwargs(
         "specprefill_keep_pct": settings.specprefill_keep_pct or DEFAULT_KEEP_RATE,
         "specprefill_threshold": settings.specprefill_threshold or DEFAULT_THRESHOLD,
     }
+
+
+def _resolve_kv_index_settings(model_id: str | None) -> ResolvedKVIndexSettings:
+    gs = _server_state.global_settings
+    cache_settings = gs.cache if gs is not None else None
+    ms = get_model_settings_for_request(model_id)
+    return resolve_kv_index_settings(cache_settings, ms)
+
+
+def _apply_kv_index_preprocess(
+    messages: list[dict],
+    kv_cfg: ResolvedKVIndexSettings,
+    *,
+    resolved_model: str | None,
+    project_path: str,
+    session_id: str,
+) -> list[dict]:
+    if not kv_cfg.enabled:
+        return messages
+    runtime = get_kv_index_runtime()
+    canon = canonicalize_stateless_messages(
+        messages,
+        index=runtime.index,
+        active_tail_turns=kv_cfg.active_tail_turns,
+        stub_max_tokens=kv_cfg.stub_max_tokens,
+        enabled=True,
+        model_id=resolved_model or "",
+        project_path=project_path,
+        session_id=session_id,
+        ttl_s=float(kv_cfg.ttl_seconds),
+    )
+    runtime.record_deflation(canon.tokens_saved)
+    updated = canon.messages
+    if kv_cfg.inline_expand:
+        updated = expand_inline_markers(
+            updated,
+            resolver=runtime.resolver,
+            session_id=session_id,
+            project_path=project_path,
+            model_id=resolved_model or "",
+        )
+    return updated
+
+
+def _build_kv_lookup_followup(
+    base_messages: list[dict],
+    base_kwargs: dict,
+    cleaned_text: str,
+    tool_calls: list,
+    *,
+    resolved_model: str | None,
+    project_path: str,
+    session_id: str,
+) -> tuple[list[dict], dict]:
+    runtime = get_kv_index_runtime()
+    lookup_msgs = execute_kv_lookup_tool_calls(
+        tool_calls,
+        resolver=runtime.resolver,
+        session_id=session_id,
+        project_path=project_path,
+        model_id=resolved_model or "",
+    )
+    serialized_calls = [
+        tc.model_dump() if hasattr(tc, "model_dump") else tc for tc in tool_calls
+    ]
+    followup_messages = [
+        *base_messages,
+        {
+            "role": "assistant",
+            "content": cleaned_text or "",
+            "tool_calls": serialized_calls,
+        },
+        *lookup_msgs,
+    ]
+    followup_kwargs = dict(base_kwargs)
+    followup_kwargs.pop("_prepared_prompt", None)
+    return followup_messages, followup_kwargs
 
 
 def _cache_kwargs(http_request: FastAPIRequest | None) -> dict[str, bool]:
@@ -5240,6 +5327,11 @@ def _resolve_template_tools(
     tools_for_template = (
         convert_tools_for_template(effective_tools) if effective_tools else None
     )
+    if not tools_disabled:
+        tools_for_template = append_kv_lookup_tool(
+            tools_for_template,
+            enabled=_resolve_kv_index_settings(request.model).enabled,
+        )
     # Gemma 4 drops required params that lack descriptions — enrich them
     if tools_for_template and "gemma" in (resolved_model or "").lower():
         tools_for_template = enrich_tool_params_for_gemma4(tools_for_template)
@@ -5353,6 +5445,20 @@ async def create_chat_completion(
         messages = chat_messages.messages
         is_partial = chat_messages.is_partial
         native_reasoning = chat_messages.native_reasoning
+
+        kv_cfg = _resolve_kv_index_settings(request.model)
+        kv_req_meta = _repo_ngram_kwargs(request, http_request)
+        kv_project_path = str(kv_req_meta.get("ngram_repo_id", ""))
+        kv_session_id = _header_ci(
+            getattr(http_request, "headers", None), "x-omlx-session-id"
+        ) or str(kv_req_meta.get("ngram_session_id", ""))
+        messages = _apply_kv_index_preprocess(
+            messages,
+            kv_cfg,
+            resolved_model=resolved_model,
+            project_path=kv_project_path,
+            session_id=kv_session_id,
+        )
 
         # Compile grammar for structured output (logit-level enforcement).
         # Grammar compilation needs the tokenizer, so ensure the engine is loaded.
@@ -5625,100 +5731,123 @@ async def create_chat_completion(
             await _raise_if_llm_lease_abort_requested(lease)
             start_time = time.perf_counter()
 
-            output = await engine.chat(messages=messages, **chat_kwargs)
+            loop_messages = messages
+            loop_kwargs = chat_kwargs
+            for _hop in range(2):
+                output = await engine.chat(messages=loop_messages, **loop_kwargs)
 
-            elapsed = time.perf_counter() - start_time
-            is_diffusion = getattr(engine, "is_diffusion_model", False)
-            first_token_at = getattr(output, "first_token_at", None)
-            ttft = (
-                (first_token_at - start_time)
-                if first_token_at is not None
-                else None
-            )
-            metric_prefill = ttft if ttft is not None else 0.0
-            gen_duration = (
-                elapsed - metric_prefill if metric_prefill > 0 else elapsed
-            )
-            speed_duration = elapsed if is_diffusion else gen_duration
-            tokens_per_sec = (
-                output.completion_tokens / speed_duration if speed_duration > 0 else 0
-            )
-            speed_text = _format_generation_speed_for_log(
-                output,
-                tokens_per_sec,
-                is_diffusion=is_diffusion,
-            )
-            logger.info(
-                f"Chat completion: model={resolved_model}, "
-                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
-                f"({speed_text}), prompt: {output.prompt_tokens}, "
-                f"finish_reason={output.finish_reason}, max_tokens={max_tokens}, "
-                f"request_max_tokens={request.max_tokens}"
-            )
-            metric_prefill_duration, metric_gen_duration = _resolve_metric_durations(
-                output,
-                is_diffusion=is_diffusion,
-                prefill_duration=metric_prefill,
-                generation_duration=gen_duration,
-            )
-
-            get_server_metrics().record_request_complete(
-                prompt_tokens=output.prompt_tokens,
-                completion_tokens=output.completion_tokens,
-                cached_tokens=output.cached_tokens,
-                prefill_duration=metric_prefill_duration,
-                generation_duration=metric_gen_duration,
-                model_id=resolved_model,
-                request_duration=elapsed,
-            )
-
-            # Separate thinking from content
-            raw_text = clean_special_tokens(output.text) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
-                raw_text,
-                leading_only=_leading_thinking_only(engine),
-                truncated=output.finish_reason == "length",
-                start_in_thinking=_chat_prompt_opens_thinking(
-                    engine, messages, chat_kwargs
-                ),
-            )
-            cleaned_thinking = sanitize_tool_call_markup(
-                thinking_content, engine.tokenizer
-            )
-
-            # Protocol parsers can return structured tool_calls directly.
-            if output.tool_calls:
-                tool_calls = _convert_parser_tool_calls(output.tool_calls)
-                cleaned_text = regular_content
-            else:
-                extraction = extract_tool_calls_with_thinking(
-                    thinking_content,
-                    regular_content,
-                    tokenizer=engine.tokenizer,
-                    tools=tools_for_template,
-                    finish_reason=output.finish_reason,
+                elapsed = time.perf_counter() - start_time
+                is_diffusion = getattr(engine, "is_diffusion_model", False)
+                first_token_at = getattr(output, "first_token_at", None)
+                ttft = (
+                    (first_token_at - start_time)
+                    if first_token_at is not None
+                    else None
                 )
-                cleaned_text = extraction.cleaned_text
-                tool_calls = extraction.tool_calls
-                recovered, withheld_payload = _nonstream_recovery_text(
-                    extraction,
-                    regular_content,
+                metric_prefill = ttft if ttft is not None else 0.0
+                gen_duration = (
+                    elapsed - metric_prefill if metric_prefill > 0 else elapsed
+                )
+                speed_duration = elapsed if is_diffusion else gen_duration
+                tokens_per_sec = (
+                    output.completion_tokens / speed_duration
+                    if speed_duration > 0
+                    else 0
+                )
+                speed_text = _format_generation_speed_for_log(
                     output,
-                    engine.tokenizer,
-                    tools_for_template,
+                    tokens_per_sec,
+                    is_diffusion=is_diffusion,
+                )
+                logger.info(
+                    f"Chat completion: model={resolved_model}, "
+                    f"{output.completion_tokens} tokens in {elapsed:.2f}s "
+                    f"({speed_text}), prompt: {output.prompt_tokens}, "
+                    f"finish_reason={output.finish_reason}, max_tokens={max_tokens}, "
+                    f"request_max_tokens={request.max_tokens}"
+                )
+                metric_prefill_duration, metric_gen_duration = _resolve_metric_durations(
+                    output,
+                    is_diffusion=is_diffusion,
+                    prefill_duration=metric_prefill,
+                    generation_duration=gen_duration,
+                )
+
+                get_server_metrics().record_request_complete(
+                    prompt_tokens=output.prompt_tokens,
+                    completion_tokens=output.completion_tokens,
+                    cached_tokens=output.cached_tokens,
+                    prefill_duration=metric_prefill_duration,
+                    generation_duration=metric_gen_duration,
+                    model_id=resolved_model,
+                    request_duration=elapsed,
+                )
+
+                # Separate thinking from content
+                raw_text = clean_special_tokens(output.text) if output.text else ""
+                thinking_content, regular_content = extract_thinking(
+                    raw_text,
+                    leading_only=_leading_thinking_only(engine),
+                    truncated=output.finish_reason == "length",
                     start_in_thinking=_chat_prompt_opens_thinking(
-                        engine, messages, chat_kwargs
+                        engine, loop_messages, loop_kwargs
                     ),
                 )
-                if recovered is not None:
-                    cleaned_text = recovered
-                elif failure := _tool_call_failure(
-                    extraction,
-                    withheld_payload=withheld_payload,
-                    finish_reason=output.finish_reason,
+                cleaned_thinking = sanitize_tool_call_markup(
+                    thinking_content, engine.tokenizer
+                )
+
+                # Protocol parsers can return structured tool_calls directly.
+                if output.tool_calls:
+                    tool_calls = _convert_parser_tool_calls(output.tool_calls)
+                    cleaned_text = regular_content
+                else:
+                    extraction = extract_tool_calls_with_thinking(
+                        thinking_content,
+                        regular_content,
+                        tokenizer=engine.tokenizer,
+                        tools=tools_for_template,
+                        finish_reason=output.finish_reason,
+                    )
+                    cleaned_text = extraction.cleaned_text
+                    tool_calls = extraction.tool_calls
+                    recovered, withheld_payload = _nonstream_recovery_text(
+                        extraction,
+                        regular_content,
+                        output,
+                        engine.tokenizer,
+                        tools_for_template,
+                        start_in_thinking=_chat_prompt_opens_thinking(
+                            engine, loop_messages, loop_kwargs
+                        ),
+                    )
+                    if recovered is not None:
+                        cleaned_text = recovered
+                    elif failure := _tool_call_failure(
+                        extraction,
+                        withheld_payload=withheld_payload,
+                        finish_reason=output.finish_reason,
+                    ):
+                        raise _ToolCallGenerationError(failure["error"])
+                    cleaned_thinking = extraction.cleaned_thinking
+
+                if (
+                    _hop == 0
+                    and kv_cfg.enabled
+                    and kv_cfg.server_tool_loop
+                    and is_kv_lookup_only_tool_calls(tool_calls)
                 ):
-                    raise _ToolCallGenerationError(failure["error"])
-                cleaned_thinking = extraction.cleaned_thinking
+                    loop_messages, loop_kwargs = _build_kv_lookup_followup(
+                        loop_messages,
+                        loop_kwargs,
+                        cleaned_text,
+                        tool_calls,
+                        resolved_model=resolved_model,
+                        project_path=kv_project_path,
+                        session_id=kv_session_id,
+                    )
+                    continue
+                break
 
             # Process response_format if specified
             if response_format and not tool_calls:
@@ -9124,6 +9253,20 @@ async def create_response(
         # returns plain dicts in {"role": str, "content": str} format.
         # Those extract functions expect Pydantic Message objects from OpenAI/Anthropic requests.
 
+        kv_cfg = _resolve_kv_index_settings(request.model)
+        kv_req_meta = _repo_ngram_kwargs(request, http_request)
+        kv_project_path = str(kv_req_meta.get("ngram_repo_id", ""))
+        kv_session_id = _header_ci(
+            getattr(http_request, "headers", None), "x-omlx-session-id"
+        ) or str(kv_req_meta.get("ngram_session_id", ""))
+        messages = _apply_kv_index_preprocess(
+            messages,
+            kv_cfg,
+            resolved_model=resolved_model,
+            project_path=kv_project_path,
+            session_id=kv_session_id,
+        )
+
         tools_disabled = request.tool_choice == "none" or (
             getattr(engine, "is_diffusion_model", False)
             and not getattr(engine, "supports_tool_calling", False)
@@ -9134,6 +9277,10 @@ async def create_response(
         tools_for_template = (
             convert_tools_for_template(effective_tools) if effective_tools else None
         )
+        if not tools_disabled:
+            tools_for_template = append_kv_lookup_tool(
+                tools_for_template, enabled=kv_cfg.enabled
+            )
 
         # Handle text.format (structured output)
         response_format = None
@@ -9380,81 +9527,104 @@ async def create_response(
         async def _build_responses_api():
             await _raise_if_llm_lease_abort_requested(lease)
             start_time = time.perf_counter()
-            output = await engine.chat(messages=messages, **chat_kwargs)
+            loop_messages = messages
+            loop_kwargs = chat_kwargs
+            for _hop in range(2):
+                output = await engine.chat(messages=loop_messages, **loop_kwargs)
 
-            elapsed = time.perf_counter() - start_time
-            first_token_at = getattr(output, "first_token_at", None)
-            prefill_duration = (
-                (first_token_at - start_time)
-                if first_token_at is not None
-                else 0.0
-            )
-            gen_duration = elapsed - prefill_duration if prefill_duration > 0 else elapsed
-            tokens_per_sec = (
-                output.completion_tokens / gen_duration if gen_duration > 0 else 0
-            )
-            logger.info(
-                f"Responses API: model={resolved_model}, "
-                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
-                f"({tokens_per_sec:.1f} tok/s)"
-            )
-            get_server_metrics().record_request_complete(
-                prompt_tokens=output.prompt_tokens,
-                completion_tokens=output.completion_tokens,
-                cached_tokens=output.cached_tokens,
-                prefill_duration=prefill_duration,
-                generation_duration=gen_duration,
-                model_id=resolved_model,
-                request_duration=elapsed,
-            )
-
-            # Process output text
-            raw_text = clean_special_tokens(output.text) if output.text else ""
-            thinking_content, regular_content = extract_thinking(
-                raw_text,
-                leading_only=_leading_thinking_only(engine),
-                truncated=output.finish_reason == "length",
-                start_in_thinking=_chat_prompt_opens_thinking(
-                    engine, messages, chat_kwargs
-                ),
-            )
-
-            # Parse tool calls
-            if output.tool_calls:
-                tool_calls = _convert_parser_tool_calls(output.tool_calls)
-                cleaned_text = regular_content
-                cleaned_thinking = sanitize_tool_call_markup(
-                    thinking_content, engine.tokenizer
+                elapsed = time.perf_counter() - start_time
+                first_token_at = getattr(output, "first_token_at", None)
+                prefill_duration = (
+                    (first_token_at - start_time)
+                    if first_token_at is not None
+                    else 0.0
                 )
-            else:
-                extraction = extract_tool_calls_with_thinking(
-                    thinking_content,
-                    regular_content,
-                    tokenizer=engine.tokenizer,
-                    tools=tools_for_template,
-                    finish_reason=output.finish_reason,
+                gen_duration = (
+                    elapsed - prefill_duration if prefill_duration > 0 else elapsed
                 )
-                cleaned_text = extraction.cleaned_text
-                tool_calls = extraction.tool_calls
-                recovered, withheld_payload = _nonstream_recovery_text(
-                    extraction,
-                    regular_content,
-                    output,
-                    engine.tokenizer,
-                    tools_for_template,
+                tokens_per_sec = (
+                    output.completion_tokens / gen_duration if gen_duration > 0 else 0
+                )
+                logger.info(
+                    f"Responses API: model={resolved_model}, "
+                    f"{output.completion_tokens} tokens in {elapsed:.2f}s "
+                    f"({tokens_per_sec:.1f} tok/s)"
+                )
+                get_server_metrics().record_request_complete(
+                    prompt_tokens=output.prompt_tokens,
+                    completion_tokens=output.completion_tokens,
+                    cached_tokens=output.cached_tokens,
+                    prefill_duration=prefill_duration,
+                    generation_duration=gen_duration,
+                    model_id=resolved_model,
+                    request_duration=elapsed,
+                )
+
+                # Process output text
+                raw_text = clean_special_tokens(output.text) if output.text else ""
+                thinking_content, regular_content = extract_thinking(
+                    raw_text,
+                    leading_only=_leading_thinking_only(engine),
+                    truncated=output.finish_reason == "length",
                     start_in_thinking=_chat_prompt_opens_thinking(
-                        engine, messages, chat_kwargs
+                        engine, loop_messages, loop_kwargs
                     ),
                 )
-                if recovered is not None:
-                    cleaned_text = recovered
-                elif failure := _tool_call_failure(
-                    extraction,
-                    withheld_payload=withheld_payload,
-                    finish_reason=output.finish_reason,
+
+                # Parse tool calls
+                if output.tool_calls:
+                    tool_calls = _convert_parser_tool_calls(output.tool_calls)
+                    cleaned_text = regular_content
+                    cleaned_thinking = sanitize_tool_call_markup(
+                        thinking_content, engine.tokenizer
+                    )
+                else:
+                    extraction = extract_tool_calls_with_thinking(
+                        thinking_content,
+                        regular_content,
+                        tokenizer=engine.tokenizer,
+                        tools=tools_for_template,
+                        finish_reason=output.finish_reason,
+                    )
+                    cleaned_text = extraction.cleaned_text
+                    tool_calls = extraction.tool_calls
+                    recovered, withheld_payload = _nonstream_recovery_text(
+                        extraction,
+                        regular_content,
+                        output,
+                        engine.tokenizer,
+                        tools_for_template,
+                        start_in_thinking=_chat_prompt_opens_thinking(
+                            engine, loop_messages, loop_kwargs
+                        ),
+                    )
+                    if recovered is not None:
+                        cleaned_text = recovered
+                    elif failure := _tool_call_failure(
+                        extraction,
+                        withheld_payload=withheld_payload,
+                        finish_reason=output.finish_reason,
+                    ):
+                        raise _ToolCallGenerationError(failure["error"])
+                    cleaned_thinking = extraction.cleaned_thinking
+
+                if (
+                    _hop == 0
+                    and kv_cfg.enabled
+                    and kv_cfg.server_tool_loop
+                    and is_kv_lookup_only_tool_calls(tool_calls)
                 ):
-                    raise _ToolCallGenerationError(failure["error"])
-                cleaned_thinking = extraction.cleaned_thinking
+                    loop_messages, loop_kwargs = _build_kv_lookup_followup(
+                        loop_messages,
+                        loop_kwargs,
+                        cleaned_text,
+                        tool_calls,
+                        resolved_model=resolved_model,
+                        project_path=kv_project_path,
+                        session_id=kv_session_id,
+                    )
+                    continue
+                break
 
             # Reverse Gemma 4 parameter renaming
             if tool_calls and "gemma" in (resolved_model or "").lower():

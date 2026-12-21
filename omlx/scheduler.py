@@ -56,6 +56,7 @@ from mlx_vlm.models import cache as _vlm_cache
 from .api.thinking import final_turn_start
 from .cache.deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .cache.deepseek_v41_delta import is_delta as is_deepseek_v41_delta
+from .cache.kv_index_runtime import get_kv_index_runtime
 from .cache.observability import BoundarySnapshotDiagnostics, CacheRateTracker
 from .cache.paged_cache import PagedCacheManager, resolve_block_extra_keys
 from .cache.pooling_delta import compact_pooling_cache_snapshot
@@ -12945,6 +12946,12 @@ class Scheduler:
         from .specprefill.policy import plan_specprefill_scoring
 
         # Apply deterministic admission before the draft workflow.
+        global_settings = _settings._global_settings
+        kv_path_a_plus = bool(
+            global_settings is not None
+            and global_settings.cache.kv_index_enabled
+            and global_settings.cache.kv_index_enable_specprefill_path_a_plus
+        )
         plan = plan_specprefill_scoring(
             remaining_tokens=remaining,
             system_prompt_end=request.specprefill_system_end,
@@ -12953,9 +12960,12 @@ class Scheduler:
             requested_keep_pct=getattr(request, "_specprefill_keep_pct", None),
             default_threshold=self._specprefill_default_threshold or DEFAULT_THRESHOLD,
             default_keep_pct=self._specprefill_default_keep_pct or DEFAULT_KEEP_RATE,
+            path_a_plus=kv_path_a_plus,
         )
         if plan is None:
             return
+        if plan.path_a_plus:
+            get_kv_index_runtime().record_path_a_plus_hit()
 
         from .specprefill.draft import run_specprefill_draft_scoring
 

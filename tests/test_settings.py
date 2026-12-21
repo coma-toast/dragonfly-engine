@@ -637,6 +637,19 @@ class TestCacheSettings:
             "hot_cache_write_through": False,
             "ane_compile_cache": False,
             "initial_cache_blocks": 256,
+            "kv_index_enabled": False,
+            "kv_index_mode": "fast_path",
+            "kv_index_active_tail_turns": 2,
+            "kv_index_server_tool_loop": False,
+            "kv_index_inline_expand": False,
+            "kv_index_enable_specprefill_path_a_plus": True,
+            "kv_index_detached_ssd_fraction": 0.25,
+            "kv_index_max_hydrated_tokens_per_turn": 8192,
+            "kv_index_max_lookups_per_turn": 8,
+            "kv_index_max_expansion_depth": 2,
+            "kv_index_recompute_ratio": 0.15,
+            "kv_index_stub_max_tokens": 64,
+            "kv_index_ttl_seconds": 86400,
         }
 
     def test_from_dict(self):

@@ -435,6 +435,19 @@ class CacheSettings:
     gdn_ssd_split_enabled: bool | None = None
     gdn_ssd_pending_max_size: str = "512MB"
     gdn_sidecar_state_dtype: str = "fp32"
+    kv_index_enabled: bool = False
+    kv_index_mode: str = "fast_path"
+    kv_index_active_tail_turns: int = 2
+    kv_index_server_tool_loop: bool = False
+    kv_index_inline_expand: bool = False
+    kv_index_enable_specprefill_path_a_plus: bool = True
+    kv_index_detached_ssd_fraction: float = 0.25
+    kv_index_max_hydrated_tokens_per_turn: int = 8192
+    kv_index_max_lookups_per_turn: int = 8
+    kv_index_max_expansion_depth: int = 2
+    kv_index_recompute_ratio: float = 0.15
+    kv_index_stub_max_tokens: int = 64
+    kv_index_ttl_seconds: int = 86400
     # Runtime-only: the configured dir that GlobalSettings.ensure_directories()
     # could not create, e.g. on a disconnected external drive.
     unavailable_ssd_cache_dir: Path | None = field(
@@ -538,6 +551,23 @@ class CacheSettings:
             "hot_cache_write_through": self.hot_cache_write_through,
             "ane_compile_cache": self.ane_compile_cache,
             "initial_cache_blocks": self.initial_cache_blocks,
+            "kv_index_enabled": self.kv_index_enabled,
+            "kv_index_mode": self.kv_index_mode,
+            "kv_index_active_tail_turns": self.kv_index_active_tail_turns,
+            "kv_index_server_tool_loop": self.kv_index_server_tool_loop,
+            "kv_index_inline_expand": self.kv_index_inline_expand,
+            "kv_index_enable_specprefill_path_a_plus": (
+                self.kv_index_enable_specprefill_path_a_plus
+            ),
+            "kv_index_detached_ssd_fraction": self.kv_index_detached_ssd_fraction,
+            "kv_index_max_hydrated_tokens_per_turn": (
+                self.kv_index_max_hydrated_tokens_per_turn
+            ),
+            "kv_index_max_lookups_per_turn": self.kv_index_max_lookups_per_turn,
+            "kv_index_max_expansion_depth": self.kv_index_max_expansion_depth,
+            "kv_index_recompute_ratio": self.kv_index_recompute_ratio,
+            "kv_index_stub_max_tokens": self.kv_index_stub_max_tokens,
+            "kv_index_ttl_seconds": self.kv_index_ttl_seconds,
         }
 
     @classmethod
@@ -588,6 +618,31 @@ class CacheSettings:
             ),
             ane_compile_cache=bool(data.get("ane_compile_cache", False)),
             initial_cache_blocks=data.get("initial_cache_blocks", 256),
+            kv_index_enabled=bool(data.get("kv_index_enabled", False)),
+            kv_index_mode=str(data.get("kv_index_mode", "fast_path")).strip().lower(),
+            kv_index_active_tail_turns=int(data.get("kv_index_active_tail_turns", 2)),
+            kv_index_server_tool_loop=bool(data.get("kv_index_server_tool_loop", False)),
+            kv_index_inline_expand=bool(data.get("kv_index_inline_expand", False)),
+            kv_index_enable_specprefill_path_a_plus=bool(
+                data.get("kv_index_enable_specprefill_path_a_plus", True)
+            ),
+            kv_index_detached_ssd_fraction=float(
+                data.get("kv_index_detached_ssd_fraction", 0.25)
+            ),
+            kv_index_max_hydrated_tokens_per_turn=int(
+                data.get("kv_index_max_hydrated_tokens_per_turn", 8192)
+            ),
+            kv_index_max_lookups_per_turn=int(
+                data.get("kv_index_max_lookups_per_turn", 8)
+            ),
+            kv_index_max_expansion_depth=int(
+                data.get("kv_index_max_expansion_depth", 2)
+            ),
+            kv_index_recompute_ratio=float(
+                data.get("kv_index_recompute_ratio", 0.15)
+            ),
+            kv_index_stub_max_tokens=int(data.get("kv_index_stub_max_tokens", 64)),
+            kv_index_ttl_seconds=int(data.get("kv_index_ttl_seconds", 86400)),
         )
 
 
@@ -2080,6 +2135,32 @@ class GlobalSettings:
                 f"Invalid initial_cache_blocks: "
                 f"{self.cache.initial_cache_blocks} (must be > 0)"
             )
+        if self.cache.kv_index_mode not in {"fast_path", "research_rerope"}:
+            errors.append(
+                f"Invalid kv_index_mode: {self.cache.kv_index_mode} "
+                "(must be 'fast_path' or 'research_rerope')"
+            )
+        if not 0.0 <= self.cache.kv_index_detached_ssd_fraction <= 0.5:
+            errors.append(
+                "Invalid kv_index_detached_ssd_fraction: "
+                f"{self.cache.kv_index_detached_ssd_fraction} (must be 0.0-0.5)"
+            )
+        if not 0.0 <= self.cache.kv_index_recompute_ratio <= 1.0:
+            errors.append(
+                "Invalid kv_index_recompute_ratio: "
+                f"{self.cache.kv_index_recompute_ratio} (must be 0.0-1.0)"
+            )
+        for field_name in (
+            "kv_index_active_tail_turns",
+            "kv_index_max_hydrated_tokens_per_turn",
+            "kv_index_max_lookups_per_turn",
+            "kv_index_max_expansion_depth",
+            "kv_index_stub_max_tokens",
+            "kv_index_ttl_seconds",
+        ):
+            value = getattr(self.cache, field_name)
+            if value <= 0:
+                errors.append(f"Invalid {field_name}: {value} (must be > 0)")
 
         # Sampling validation
         if (
