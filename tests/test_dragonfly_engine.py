@@ -17,6 +17,22 @@ import omlx
 from omlx.admin.auth import require_admin
 from omlx.admin.routes import router as admin_router
 from omlx.api.openai_models import ChatCompletionRequest, CompletionRequest
+from omlx.cache.kv_hashmap_index import (
+    BridgeResolveResult,
+    DiskTextRef,
+    KVHashMapIndex,
+    KVIndexEntry,
+    StubResolver,
+)
+from omlx.cache.kv_index_runtime import (
+    KVIndexRuntime,
+    canonicalize_stateless_messages,
+    execute_kv_lookup_tool_calls,
+    expand_inline_markers,
+    kv_lookup_tool_schema,
+    set_kv_index_runtime,
+)
+from omlx.cache.paged_cache import compute_block_hash
 from omlx.engine.batched import BatchedEngine
 from omlx.engine.vlm import VLMBatchedEngine
 from omlx.model_settings import ModelSettings as PerModelSettings
@@ -30,7 +46,8 @@ from omlx.patches.mlx_lm_mtp.repo_ngram import (
 from omlx.patches.mlx_lm_mtp.session_suffix import SessionSuffixOverlayManager
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
-from omlx.settings import CompactionDraftSettings, GlobalSettings
+from omlx.settings import CacheSettings, CompactionDraftSettings, GlobalSettings
+from omlx.specprefill.policy import plan_specprefill_scoring
 
 
 class _FakeTokenizer:
@@ -569,3 +586,392 @@ def test_global_settings_api_compaction_draft_and_repo_scope(tmp_path: Path):
         assert compact_resp.status_code == 200
         assert compact_resp.json()["session_id"] == "__repo__"
         assert session_mgr.get("repo-shared", expected_vk, "__repo__") is not None
+
+
+_EXPECTED_KV_INDEX_STATS_KEYS = {
+    "enabled",
+    "mode",
+    "active_tail_turns",
+    "specprefill_path_a_plus",
+    "server_tool_loop",
+    "inline_expand",
+    "detached_ssd_fraction",
+    "entries_count",
+    "meta_bytes",
+    "max_entries",
+    "max_meta_bytes",
+    "detached_ssd_bytes",
+    "kv_index_hits_path_a",
+    "kv_index_hits_path_a_plus",
+    "kv_index_hits_path_b",
+    "kv_index_misses",
+    "kv_index_fallbacks_to_path_a",
+    "kv_index_stale_invalidations",
+    "kv_index_cycles_blocked",
+    "kv_index_tokens_saved",
+    "avg_hydration_latency_ms",
+}
+
+
+class _ExpiredBridge:
+    def __init__(self, expired_keys: set[str]) -> None:
+        self._expired_keys = set(expired_keys)
+
+    def resolve(
+        self,
+        *,
+        key: str,
+        session_id: str = "",
+        project_path: str = "",
+        mode: str = "full",
+        start_line: int = 0,
+        end_line: int = 0,
+        repair_reason: str = "",
+    ) -> BridgeResolveResult:
+        if key in self._expired_keys:
+            return BridgeResolveResult(
+                found=False,
+                expired=True,
+                expired_ref=key,
+            )
+        return BridgeResolveResult(found=False)
+
+
+def _hash_messages_blocks(
+    messages: list[dict], tokenizer: _WordTokenizer, block_size: int = 16
+) -> list[bytes]:
+    tokens: list[int] = []
+    for msg in messages:
+        tokens.extend(tokenizer.encode(f"{msg['role']}: {msg['content']}\n"))
+    parent: bytes | None = None
+    hashes: list[bytes] = []
+    for start in range(0, len(tokens) - block_size + 1, block_size):
+        block_hash = compute_block_hash(
+            parent, tokens[start : start + block_size], model_name="qwen4-test"
+        )
+        hashes.append(block_hash)
+        parent = block_hash
+    return hashes
+
+
+def test_kv_index_settings_defaults_and_admin_global_settings_roundtrip(
+    tmp_path: Path,
+):
+    defaults = CacheSettings()
+    assert defaults.kv_index_enabled is False
+    assert defaults.kv_index_mode == "fast_path"
+    assert defaults.kv_index_active_tail_turns == 2
+    assert defaults.kv_index_server_tool_loop is False
+    assert defaults.kv_index_inline_expand is False
+    assert defaults.kv_index_enable_specprefill_path_a_plus is True
+    assert defaults.kv_index_detached_ssd_fraction == 0.25
+    assert defaults.kv_index_max_hydrated_tokens_per_turn == 8192
+    assert defaults.kv_index_max_lookups_per_turn == 8
+    assert defaults.kv_index_max_expansion_depth == 2
+    assert defaults.kv_index_recompute_ratio == 0.15
+    assert defaults.kv_index_stub_max_tokens == 64
+    assert defaults.kv_index_ttl_seconds == 86400
+
+    restored = CacheSettings.from_dict(defaults.to_dict())
+    assert restored == defaults
+
+    ms = PerModelSettings()
+    assert ms.kv_index_enabled is None
+    assert ms.kv_index_mode is None
+    assert ms.kv_index_active_tail_turns is None
+    assert ms.kv_index_server_tool_loop is None
+    assert ms.kv_index_inline_expand is None
+    assert ms.kv_index_enable_specprefill_path_a_plus is None
+    assert ms.kv_index_detached_ssd_fraction is None
+    assert ms.kv_index_max_hydrated_tokens_per_turn is None
+    assert ms.kv_index_max_lookups_per_turn is None
+    assert ms.kv_index_max_expansion_depth is None
+    assert ms.kv_index_recompute_ratio is None
+    assert ms.kv_index_stub_max_tokens is None
+    assert ms.kv_index_ttl_seconds is None
+
+    gs = GlobalSettings(base_path=tmp_path)
+    app = _make_admin_client()
+    with (
+        patch("omlx.admin.routes._get_global_settings", return_value=gs),
+        patch("omlx.admin.routes._get_settings_manager", return_value=None),
+        TestClient(app) as client,
+    ):
+        get_resp = client.get("/admin/api/global-settings")
+        assert get_resp.status_code == 200
+        cache_data = get_resp.json()["cache"]
+        assert cache_data["kv_index_enabled"] is False
+        assert cache_data["kv_index_mode"] == "fast_path"
+        assert cache_data["kv_index_active_tail_turns"] == 2
+        assert cache_data["kv_index_enable_specprefill_path_a_plus"] is True
+        assert cache_data["kv_index_ttl_seconds"] == 86400
+
+        bad_mode = client.post(
+            "/admin/api/global-settings",
+            json={"kv_index_mode": "invalid_mode"},
+        )
+        assert bad_mode.status_code == 400
+
+        bad_fraction = client.post(
+            "/admin/api/global-settings",
+            json={"kv_index_detached_ssd_fraction": 0.75},
+        )
+        assert bad_fraction.status_code == 400
+
+        bad_ratio = client.post(
+            "/admin/api/global-settings",
+            json={"kv_index_recompute_ratio": 1.5},
+        )
+        assert bad_ratio.status_code == 400
+
+        bad_tail = client.post(
+            "/admin/api/global-settings",
+            json={"kv_index_active_tail_turns": 0},
+        )
+        assert bad_tail.status_code == 400
+
+        post_resp = client.post(
+            "/admin/api/global-settings",
+            json={
+                "kv_index_enabled": True,
+                "kv_index_mode": "research_rerope",
+                "kv_index_active_tail_turns": 3,
+                "kv_index_server_tool_loop": True,
+                "kv_index_inline_expand": True,
+                "kv_index_enable_specprefill_path_a_plus": False,
+                "kv_index_detached_ssd_fraction": 0.4,
+                "kv_index_max_hydrated_tokens_per_turn": 4096,
+                "kv_index_max_lookups_per_turn": 4,
+                "kv_index_max_expansion_depth": 3,
+                "kv_index_recompute_ratio": 0.25,
+                "kv_index_stub_max_tokens": 48,
+                "kv_index_ttl_seconds": 3600,
+            },
+        )
+        assert post_resp.status_code == 200
+        reloaded = GlobalSettings.load(base_path=tmp_path)
+        assert reloaded.cache.kv_index_enabled is True
+        assert reloaded.cache.kv_index_mode == "research_rerope"
+        assert reloaded.cache.kv_index_active_tail_turns == 3
+        assert reloaded.cache.kv_index_server_tool_loop is True
+        assert reloaded.cache.kv_index_inline_expand is True
+        assert reloaded.cache.kv_index_enable_specprefill_path_a_plus is False
+        assert reloaded.cache.kv_index_detached_ssd_fraction == 0.4
+        assert reloaded.cache.kv_index_max_hydrated_tokens_per_turn == 4096
+        assert reloaded.cache.kv_index_max_lookups_per_turn == 4
+        assert reloaded.cache.kv_index_max_expansion_depth == 3
+        assert reloaded.cache.kv_index_recompute_ratio == 0.25
+        assert reloaded.cache.kv_index_stub_max_tokens == 48
+        assert reloaded.cache.kv_index_ttl_seconds == 3600
+
+
+def test_kv_index_tail2_canonicalizer_immutable_prefix_and_admin_api(
+    tmp_path: Path,
+):
+    tok = _WordTokenizer()
+    index = KVHashMapIndex(
+        db_path=tmp_path / "kv_index.db",
+        blob_dir=tmp_path / "blobs",
+        enabled=True,
+    )
+    bridge = _ExpiredBridge({"ctx:ctx_note_exp"})
+    resolver = StubResolver(index=index, bridge=bridge)
+    runtime = KVIndexRuntime(index=index, resolver=resolver)
+
+    def _tool_body(turn: int) -> str:
+        return " ".join(
+            f"turn_{turn}_record_{idx}_payload_alpha_beta_gamma" for idx in range(40)
+        )
+
+    messages: list[dict] = [
+        {"role": "system", "content": "You are a precise coding assistant. " * 20},
+    ]
+    for turn in range(1, 6):
+        messages.append({"role": "user", "content": f"Inspect output for turn {turn}"})
+        messages.append({"role": "assistant", "content": f"Calling tool for turn {turn}"})
+        messages.append(
+            {
+                "role": "tool",
+                "name": f"read_turn_{turn}",
+                "content": _tool_body(turn),
+            }
+        )
+    # Seed a prior ctx stub that will be evicted mid-session via evictSessionLRU.
+    messages.insert(
+        2,
+        {
+            "role": "user",
+            "content": "Context ref [kv:ctx:ctx_note_exp | design note | 200t]",
+        },
+    )
+
+    first = canonicalize_stateless_messages(
+        messages,
+        index=index,
+        active_tail_turns=2,
+        stub_max_tokens=64,
+        min_deflate_tokens=128,
+        enabled=True,
+        session_id="sess-tail2",
+        project_path="repo-tail2",
+    )
+    assert first.deflated_count == 3
+    assert first.tokens_saved > 0
+    runtime.record_deflation(first.tokens_saved)
+
+    tool_msgs = [m for m in first.messages if m["role"] == "tool"]
+    assert len(tool_msgs) == 5
+    for old_msg in tool_msgs[:3]:
+        assert old_msg["content"].startswith("[kv:sha256:")
+        assert old_msg["content"].endswith("]")
+    assert tool_msgs[3]["content"] == _tool_body(4)
+    assert tool_msgs[4]["content"] == _tool_body(5)
+
+    hashes_before = _hash_messages_blocks(first.messages, tok, block_size=16)
+
+    # Simulate mid-session evictSessionLRU expiry on a deflated chunk and ctx note.
+    index.invalidate(key=first.stub_keys[0])
+    second = canonicalize_stateless_messages(
+        messages,
+        index=index,
+        active_tail_turns=2,
+        stub_max_tokens=64,
+        min_deflate_tokens=128,
+        enabled=True,
+        session_id="sess-tail2",
+        project_path="repo-tail2",
+    )
+    hashes_after = _hash_messages_blocks(second.messages, tok, block_size=16)
+    shared_blocks = 0
+    for before, after in zip(hashes_before, hashes_after):
+        if before != after:
+            break
+        shared_blocks += 1
+    assert shared_blocks / len(hashes_before) >= 0.85
+
+    # Lazy ExpiredRef surfaces on kv_lookup without rewriting prefix blocks.
+    lookup_msgs = execute_kv_lookup_tool_calls(
+        [
+            {
+                "id": "call_exp_1",
+                "type": "function",
+                "function": {
+                    "name": "kv_lookup",
+                    "arguments": '{"keys": ["ctx:ctx_note_exp"]}',
+                },
+            }
+        ],
+        resolver=resolver,
+        session_id="sess-tail2",
+        project_path="repo-tail2",
+    )
+    assert len(lookup_msgs) == 1
+    assert lookup_msgs[0]["role"] == "tool"
+    assert '"status": "expired"' in lookup_msgs[0]["content"]
+    assert '"expired_ref": "ctx:ctx_note_exp"' in lookup_msgs[0]["content"]
+
+    # Path A+ SpecPrefill scores only uncached suffix tokens beyond cached_tokens.
+    uncached_suffix = list(range(500, 520))
+    plan = plan_specprefill_scoring(
+        remaining_tokens=uncached_suffix,
+        system_prompt_end=10,
+        cached_tokens=14,
+        requested_threshold=4,
+        requested_keep_pct=0.25,
+        default_threshold=8,
+        default_keep_pct=0.20,
+        path_a_plus=True,
+    )
+    assert plan is not None
+    assert plan.effective_system == 0
+    assert list(plan.tokens_to_score) == uncached_suffix
+    assert plan.path_a_plus is True
+    runtime.record_path_a_plus_hit()
+
+    gs = GlobalSettings(base_path=tmp_path)
+    gs.cache.kv_index_enabled = True
+    app = _make_admin_client()
+    set_kv_index_runtime(runtime)
+    try:
+        with (
+            patch("omlx.admin.routes._get_global_settings", return_value=gs),
+            patch("omlx.admin.routes._get_settings_manager", return_value=None),
+            TestClient(app) as client,
+        ):
+            stats_resp = client.get("/admin/api/cache/kv-index/stats")
+            assert stats_resp.status_code == 200
+            stats = stats_resp.json()
+            assert set(stats.keys()) == _EXPECTED_KV_INDEX_STATS_KEYS
+            assert stats["enabled"] is True
+            assert stats["entries_count"] == 3
+            assert stats["kv_index_hits_path_a_plus"] == 1
+            assert stats["kv_index_tokens_saved"] >= first.tokens_saved
+            assert isinstance(stats["kv_index_fallbacks_to_path_a"], dict)
+
+            inv_resp = client.post(
+                "/admin/api/cache/kv-index/invalidate",
+                json={"session_id": "sess-tail2"},
+            )
+            assert inv_resp.status_code == 200
+            inv = inv_resp.json()
+            assert inv["status"] == "ok"
+            assert inv["invalidated"] == 3
+            assert inv["entries_remaining"] == 0
+    finally:
+        set_kv_index_runtime(None)
+        index.close()
+
+
+def test_kv_index_disabled_passthrough_and_inline_expand(tmp_path: Path):
+    index = KVHashMapIndex(
+        db_path=tmp_path / "kv_disabled.db",
+        blob_dir=tmp_path / "blobs",
+        enabled=True,
+    )
+    resolver = StubResolver(index=index)
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "tool", "name": "t1", "content": "x" * 1000},
+        {"role": "tool", "name": "t2", "content": "y" * 1000},
+        {"role": "tool", "name": "t3", "content": "z" * 1000},
+    ]
+
+    disabled = canonicalize_stateless_messages(
+        messages,
+        index=index,
+        active_tail_turns=2,
+        enabled=False,
+    )
+    assert disabled.messages is messages
+    assert disabled.deflated_count == 0
+    assert disabled.tokens_saved == 0
+    assert index.stats()["entries"] == 0
+
+    schema = kv_lookup_tool_schema()
+    assert schema["type"] == "function"
+    assert schema["function"]["name"] == "kv_lookup"
+
+    index.put(
+        KVIndexEntry(
+            key="sha256:expand0000000001",
+            key_kind="content_chunk",
+            summary_stub="[kv:sha256:expand0000000001 | note | 10t]",
+            token_count=10,
+            disk_text_ref=DiskTextRef(kind="blob", ref_or_path=""),
+            session_id="sess-exp",
+        ),
+        raw_text="EXPANDED_VALUE",
+        path_a=True,
+    )
+    expand_msgs = [
+        {"role": "user", "content": "keep [expand:sha256:expand0000000001] raw"},
+        {"role": "user", "content": "tail [expand:sha256:expand0000000001]"},
+    ]
+    expanded = expand_inline_markers(
+        expand_msgs,
+        resolver=resolver,
+        session_id="sess-exp",
+    )
+    assert expanded[0]["content"] == "keep [expand:sha256:expand0000000001] raw"
+    assert expanded[1]["content"] == "tail EXPANDED_VALUE"
+    index.close()
