@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression tests for omlx-web KV Hash-Map Index settings and status UI (JD-557)."""
 
+import html
 import json
 import re
 from pathlib import Path
@@ -77,7 +78,7 @@ def test_settings_template_renders_experimental_kv_index_section_off_and_on():
         assert "globalSettings.cache.kv_index_active_tail_turns" in rendered
         assert "globalSettings.cache.kv_index_enable_specprefill_path_a_plus" in rendered
         assert "0 extra KV SSD writes" in rendered
-        assert "<=25%" in rendered
+        assert "<=25%" in html.unescape(rendered)
 
 
 def test_status_template_binds_kv_index_path_hits_and_fallbacks():
