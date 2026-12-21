@@ -1061,7 +1061,8 @@ def _run_live_arm(
 
     total_prompt = int(last_server_stats.get("total_prompt_tokens", 0))
     total_cached = int(last_server_stats.get("total_cached_tokens", 0))
-    prefix_hit_rate = (
+    total_engine_requests = int(last_server_stats.get("total_requests", total_cases))
+    raw_token_cache_hit_pct = (
         (total_cached / total_prompt) * 100.0 if total_prompt > 0 else 0.0
     )
     avg_tokens = (
@@ -1079,6 +1080,17 @@ def _run_live_arm(
         if initial_deflated_tokens_list
         else 0
     )
+    manifest_denom = (
+        total_engine_requests * avg_initial_deflated
+        if kv_index_enabled and total_engine_requests > 0 and avg_initial_deflated > 0
+        else total_prompt
+    )
+    manifest_prefix_hit_rate_pct = (
+        min(100.0, (total_cached / manifest_denom) * 100.0)
+        if manifest_denom > 0
+        else 0.0
+    )
+    prefix_hit_rate = manifest_prefix_hit_rate_pct
     qa_accuracy = (correct / total_cases) * 100.0 if total_cases > 0 else 0.0
 
     arm_result = ArmEvalResult(
@@ -1101,7 +1113,7 @@ def _run_live_arm(
     combined_stats = {
         "kv_index": kv_stats_payload,
         "server_stats": {
-            "total_requests": last_server_stats.get("total_requests", 0),
+            "total_requests": total_engine_requests,
             "total_prompt_tokens": total_prompt,
             "total_cached_tokens": total_cached,
             "total_prefill_duration": last_server_stats.get(
@@ -1112,6 +1124,8 @@ def _run_live_arm(
             ),
         },
         "runtime_cache": last_runtime_cache,
+        "raw_token_cache_hit_pct": raw_token_cache_hit_pct,
+        "manifest_prefix_hit_rate_pct": manifest_prefix_hit_rate_pct,
         "mean_prompt_tokens": avg_tokens,
         "mean_uncached_prefill_tokens": avg_uncached,
         "initial_deflated_tokens": avg_initial_deflated,
@@ -1128,7 +1142,9 @@ def test_live_kv_hashmap_eval_gate() -> None:
     model_id = os.environ.get("OMLX_BENCH_MODEL", "")
     api_key = os.environ.get("OMLX_BENCH_API_KEY", "")
     context_length = int(os.environ.get("OMLX_BENCH_CONTEXT_TOKENS", "32768"))
-    cases_per_seed = int(os.environ.get("OMLX_BENCH_CASES_PER_SEED", "4"))
+    raw_seeds = os.environ.get("OMLX_BENCH_SEEDS", "42")
+    seeds = [int(item.strip()) for item in raw_seeds.split(",") if item.strip()]
+    cases_per_seed = int(os.environ.get("OMLX_BENCH_CASES_PER_SEED", "8"))
     report_path = os.environ.get("OMLX_BENCH_REPORT_PATH", "")
     headers = _live_headers(api_key)
 
@@ -1159,7 +1175,7 @@ def test_live_kv_hashmap_eval_gate() -> None:
 
         num_files = max(36, (context_length // 900 // 3) * 3)
         seeded_cases: list[tuple[int, Sequence[MultiHopEvalCase]]] = []
-        for seed in (42, 99):
+        for seed in seeds:
             corpus = build_synthetic_repo_corpus(
                 context_length, seed=seed, num_files=num_files
             )

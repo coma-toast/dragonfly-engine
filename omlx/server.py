@@ -5767,13 +5767,14 @@ async def create_chat_completion(
                 else 0
             )
             for _hop in range(max_kv_hops + 1):
+                hop_start_time = time.perf_counter()
                 output = await engine.chat(messages=loop_messages, **loop_kwargs)
 
-                elapsed = time.perf_counter() - start_time
+                elapsed = time.perf_counter() - hop_start_time
                 is_diffusion = getattr(engine, "is_diffusion_model", False)
                 first_token_at = getattr(output, "first_token_at", None)
                 ttft = (
-                    (first_token_at - start_time)
+                    (first_token_at - hop_start_time)
                     if first_token_at is not None
                     else None
                 )
@@ -9571,12 +9572,13 @@ async def create_response(
                 else 0
             )
             for _hop in range(max_kv_hops + 1):
+                hop_start_time = time.perf_counter()
                 output = await engine.chat(messages=loop_messages, **loop_kwargs)
 
-                elapsed = time.perf_counter() - start_time
+                elapsed = time.perf_counter() - hop_start_time
                 first_token_at = getattr(output, "first_token_at", None)
                 prefill_duration = (
-                    (first_token_at - start_time)
+                    (first_token_at - hop_start_time)
                     if first_token_at is not None
                     else 0.0
                 )
