@@ -56,17 +56,24 @@ def _default_token_count(text: str) -> int:
 
 
 def _extract_label(msg: dict[str, object], clean_text: str) -> str:
+    first_line = ""
+    for line in clean_text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            first_line = stripped
+            break
     raw_name = msg.get("name")
     if (
         isinstance(raw_name, str)
         and raw_name.strip()
         and raw_name.strip().lower() != "unknown"
     ):
-        return raw_name.strip()[:48]
-    for line in clean_text.splitlines():
-        stripped = line.strip()
-        if stripped:
-            return stripped[:48]
+        clean_name = raw_name.strip()
+        if first_line and clean_name not in first_line:
+            return f"{clean_name}: {first_line}"[:64]
+        return clean_name[:64]
+    if first_line:
+        return first_line[:64]
     return "tool_output"
 
 
@@ -225,8 +232,11 @@ def kv_lookup_tool_schema() -> dict[str, object]:
         "function": {
             "name": "kv_lookup",
             "description": (
-                "Hydrate full text for one or more deflated [kv:<key> | ...] "
-                "context stubs from the KV index."
+                "Retrieve the full text of one or more [kv:<key> | ...] stubs "
+                "whose original tool output was omitted from context. You MUST "
+                "call kv_lookup with the exact key (such as sha256:..., ctx:..., "
+                "sym:...) whenever answering requires details from a [kv:...] "
+                "stub; never guess or fabricate omitted contents."
             ),
             "parameters": {
                 "type": "object",
@@ -235,7 +245,9 @@ def kv_lookup_tool_schema() -> dict[str, object]:
                         "type": "array",
                         "items": {"type": "string"},
                         "description": (
-                            "Stub keys to resolve (for example sha256:..., ctx:..., sym:...)."
+                            "Exact stub keys to hydrate (for example sha256:..., "
+                            "ctx:..., sym:...); strip the surrounding [kv: and "
+                            "| ...] wrapper."
                         ),
                     },
                     "repair_reason": {

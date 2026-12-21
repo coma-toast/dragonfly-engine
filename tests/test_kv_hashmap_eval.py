@@ -126,7 +126,7 @@ class MultiHopEvalCase:
 
     case_id: str
     question: str
-    messages: tuple[dict[str, str], ...]
+    messages: tuple[dict[str, object], ...]
     hop_files: tuple[str, str, str]
     hop_symbols: tuple[str, str, str]
     needle_text: str
@@ -367,51 +367,78 @@ def build_multihop_eval_cases(
 ) -> tuple[MultiHopEvalCase, ...]:
     """Build multi-turn tool conversations for every 3-hop chain in ``corpus``."""
     counter = token_counter if token_counter is not None else estimate_tokens
-    system_msg = {
+    system_msg: dict[str, object] = {
         "role": "system",
         "content": (
             "You are a repository analysis assistant. Historical tool outputs "
-            "may appear as compact stubs like [kv:sha256:... | read_... | Nt]. "
-            "When you need a file's contents, call the kv_lookup tool with its "
-            "exact sha256:... key. Follow NEXT_HOP_FILE and TARGET_FILE across "
-            "each hop to the leaf module, then reply with the exact NEEDLE-... "
-            "calibration_token value only."
+            "have been deflated into [kv:sha256:... | label | Nt] stubs whose "
+            "bodies are omitted. You MUST call the kv_lookup tool with the "
+            "exact sha256:... key for every module in the hop chain (entry -> "
+            "NEXT_HOP_FILE -> TARGET_FILE) before answering; never guess a "
+            "NEEDLE token. After reading the leaf module via kv_lookup, reply "
+            "with the exact NEEDLE-... calibration_token value."
         ),
     }
 
-    history_msgs: list[dict[str, str]] = [system_msg]
-    for repo_file in corpus.files:
+    history_msgs: list[dict[str, object]] = [system_msg]
+    for file_idx, repo_file in enumerate(corpus.files):
+        tool_name = f"read_{repo_file.path_str.replace('/', '_')}"
+        call_id = f"call_read_{file_idx}"
         history_msgs.append(
             {"role": "user", "content": f"Read file {repo_file.path_str}"}
         )
         history_msgs.append(
             {
                 "role": "assistant",
-                "content": f"Inspecting {repo_file.path_str} for symbol references.",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": tool_name,
+                            "arguments": json.dumps({"path": repo_file.path_str}),
+                        },
+                    }
+                ],
             }
         )
         history_msgs.append(
             {
                 "role": "tool",
-                "name": f"read_{repo_file.path_str.replace('/', '_')}",
+                "tool_call_id": call_id,
+                "name": tool_name,
                 "content": repo_file.content,
             }
         )
 
     for tail_idx in range(active_tail_turns):
+        tail_name = f"tail_status_{tail_idx}"
+        tail_call_id = f"call_tail_{tail_idx}"
         history_msgs.append(
             {"role": "user", "content": f"Summarize active check {tail_idx}."}
         )
         history_msgs.append(
             {
                 "role": "assistant",
-                "content": f"Reviewing active tail check {tail_idx}.",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": tail_call_id,
+                        "type": "function",
+                        "function": {
+                            "name": tail_name,
+                            "arguments": json.dumps({"check": tail_idx}),
+                        },
+                    }
+                ],
             }
         )
         history_msgs.append(
             {
                 "role": "tool",
-                "name": f"tail_status_{tail_idx}",
+                "tool_call_id": tail_call_id,
+                "name": tail_name,
                 "content": (
                     f"active_tail_turn={tail_idx} status=ok "
                     + ("heartbeat " * 40)
@@ -423,7 +450,9 @@ def build_multihop_eval_cases(
     for chain in corpus.chains:
         msgs = list(history_msgs)
         msgs.append({"role": "user", "content": chain.question})
-        baseline_tokens = sum(counter(msg["content"]) for msg in msgs)
+        baseline_tokens = sum(
+            counter(str(msg.get("content") or "")) for msg in msgs
+        )
         cases.append(
             MultiHopEvalCase(
                 case_id=chain.chain_id,
@@ -981,7 +1010,7 @@ def _reset_live_arm_state(
     inv = client.post(
         f"{base_url}/admin/api/cache/kv-index/invalidate",
         headers=headers,
-        json={"clear_all": True},
+        json={"all": True},
     )
     inv.raise_for_status()
     for endpoint in (
@@ -1137,18 +1166,21 @@ def _run_live_arm(
                     "role": "system",
                     "content": _BASELINE_SYSTEM_PROMPT,
                 }
+            req_body: dict[str, object] = {
+                "model": model_id,
+                "messages": req_messages,
+                "max_tokens": 512,
+                "temperature": 0.0,
+                "stream": False,
+                "chat_template_kwargs": {"enable_thinking": False},
+            }
+            if not kv_index_enabled:
+                req_body["tool_choice"] = "none"
             started = time.perf_counter()
             resp = client.post(
                 f"{base_url}/v1/chat/completions",
                 headers=req_headers,
-                json={
-                    "model": model_id,
-                    "messages": req_messages,
-                    "max_tokens": 512,
-                    "temperature": 0.0,
-                    "stream": False,
-                    "chat_template_kwargs": {"enable_thinking": False},
-                },
+                json=req_body,
             )
             wall_ms = (time.perf_counter() - started) * 1000.0
             resp.raise_for_status()
@@ -1181,9 +1213,11 @@ def _run_live_arm(
 
             if kv_index_enabled:
                 tool_msgs = [m for m in case.messages if m.get("role") == "tool"]
-                tail_tokens = sum(token_counter(m["content"]) for m in tool_msgs[-2:])
+                tail_tokens = sum(
+                    token_counter(str(m.get("content") or "")) for m in tool_msgs[-2:]
+                )
                 non_tool_tokens = sum(
-                    token_counter(m["content"])
+                    token_counter(str(m.get("content") or ""))
                     for m in case.messages
                     if m.get("role") != "tool"
                 )
@@ -1343,7 +1377,7 @@ def test_live_kv_hashmap_eval_gate() -> None:
 
         live_counter = _load_live_token_counter(model_id)
         num_files = max(36, (context_length // 900 // 3) * 3)
-        framing_overhead = num_files * 95 + 450
+        framing_overhead = num_files * 115 + 500
         corpus_target = max(4096, context_length - framing_overhead)
         seeded_cases: list[tuple[int, Sequence[MultiHopEvalCase]]] = []
         for seed in seeds:
