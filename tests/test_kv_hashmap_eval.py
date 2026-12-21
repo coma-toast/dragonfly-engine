@@ -356,8 +356,12 @@ def build_multihop_eval_cases(
     system_msg = {
         "role": "system",
         "content": (
-            "You are a repository analysis assistant. Use tool outputs and "
-            "kv_lookup stubs to answer cross-file symbol lookup questions accurately."
+            "You are a repository analysis assistant. Historical tool outputs "
+            "may appear as compact stubs like [kv:sha256:... | read_... | Nt]. "
+            "When you need a file's contents, call the kv_lookup tool with its "
+            "exact sha256:... key. Follow NEXT_HOP_FILE and TARGET_FILE across "
+            "each hop to the leaf module, then reply with the exact NEEDLE-... "
+            "calibration_token value only."
         ),
     }
 
@@ -891,25 +895,68 @@ def _extract_chat_answer(payload: dict[str, object]) -> tuple[str, int]:
     return text, prompt_tokens
 
 
+def _fetch_session_model_stats(
+    client: httpx.Client,
+    base_url: str,
+    model_id: str,
+    headers: dict[str, str],
+) -> tuple[dict[str, object], dict[str, object]]:
+    resp = client.get(
+        f"{base_url}/admin/api/stats",
+        params={"model": model_id, "scope": "session"},
+        headers=headers,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    runtime_cache = payload.get("runtime_cache")
+    if not isinstance(runtime_cache, dict):
+        runtime_cache = {}
+    return payload, runtime_cache
+
+
+def _reset_live_arm_state(
+    client: httpx.Client,
+    base_url: str,
+    headers: dict[str, str],
+) -> None:
+    inv = client.post(
+        f"{base_url}/admin/api/cache/kv-index/invalidate",
+        headers=headers,
+        json={"clear_all": True},
+    )
+    inv.raise_for_status()
+    for endpoint in (
+        "/admin/api/hot-cache/clear",
+        "/admin/api/ssd-cache/clear",
+        "/admin/api/stats/clear",
+    ):
+        resp = client.post(f"{base_url}{endpoint}", headers=headers)
+        if resp.status_code not in (200, 400, 404):
+            resp.raise_for_status()
+
+
 def _run_live_arm(
     client: httpx.Client,
     *,
     base_url: str,
     model_id: str,
     headers: dict[str, str],
-    cases: Sequence[MultiHopEvalCase],
+    seeded_cases: Sequence[tuple[int, Sequence[MultiHopEvalCase]]],
     arm_name: str,
     kv_index_enabled: bool,
     kv_index_mode: str,
     kv_index_enable_specprefill_path_a_plus: bool,
     context_length: int,
 ) -> tuple[ArmEvalResult, dict[str, object]]:
+    _reset_live_arm_state(client, base_url, headers)
     settings_resp = client.post(
         f"{base_url}/admin/api/global-settings",
         headers=headers,
         json={
             "kv_index_enabled": kv_index_enabled,
             "kv_index_mode": kv_index_mode,
+            "kv_index_active_tail_turns": 2,
+            "kv_index_server_tool_loop": kv_index_enabled,
             "kv_index_enable_specprefill_path_a_plus": (
                 kv_index_enable_specprefill_path_a_plus
             ),
@@ -919,53 +966,120 @@ def _run_live_arm(
 
     ttft_samples: list[float] = []
     prompt_tokens_list: list[int] = []
+    uncached_tokens_list: list[int] = []
+    initial_deflated_tokens_list: list[int] = []
+    case_records: list[dict[str, object]] = []
     correct = 0
+    total_cases = 0
+    prev_prefill_s = 0.0
+    prev_cached = 0
+    prev_prompt = 0
+    last_server_stats: dict[str, object] = {}
+    last_runtime_cache: dict[str, object] = {}
 
-    for case in cases:
-        started = time.perf_counter()
-        resp = client.post(
-            f"{base_url}/v1/chat/completions",
-            headers=headers,
-            json={
-                "model": model_id,
-                "messages": list(case.messages),
-                "max_tokens": 128,
-                "temperature": 0.0,
-                "stream": False,
-            },
-        )
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
-        resp.raise_for_status()
-        answer_text, prompt_tokens = _extract_chat_answer(resp.json())
-        ttft_samples.append(elapsed_ms)
-        prompt_tokens_list.append(
-            prompt_tokens if prompt_tokens > 0 else case.baseline_tokens
-        )
-        if case.expected_answer in answer_text:
-            correct += 1
+    for seed, cases in seeded_cases:
+        session_id = f"jd560-{arm_name}-seed-{seed}"
+        req_headers = {**headers, "X-oMLX-Session-Id": session_id}
+        for case in cases:
+            total_cases += 1
+            started = time.perf_counter()
+            resp = client.post(
+                f"{base_url}/v1/chat/completions",
+                headers=req_headers,
+                json={
+                    "model": model_id,
+                    "messages": list(case.messages),
+                    "max_tokens": 256,
+                    "temperature": 0.0,
+                    "stream": False,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                },
+            )
+            wall_ms = (time.perf_counter() - started) * 1000.0
+            resp.raise_for_status()
+            answer_text, prompt_tokens = _extract_chat_answer(resp.json())
+
+            server_stats, runtime_cache = _fetch_session_model_stats(
+                client, base_url, model_id, headers
+            )
+            last_server_stats = server_stats
+            last_runtime_cache = runtime_cache
+            cur_prefill_s = float(server_stats.get("total_prefill_duration", 0.0))
+            cur_cached = int(server_stats.get("total_cached_tokens", 0))
+            cur_prompt = int(server_stats.get("total_prompt_tokens", 0))
+
+            prefill_delta_ms = (cur_prefill_s - prev_prefill_s) * 1000.0
+            cached_delta = max(0, cur_cached - prev_cached)
+            prompt_delta = max(0, cur_prompt - prev_prompt)
+            prev_prefill_s = cur_prefill_s
+            prev_cached = cur_cached
+            prev_prompt = cur_prompt
+
+            effective_ttft_ms = prefill_delta_ms if prefill_delta_ms > 0.0 else wall_ms
+            effective_prompt_tokens = (
+                prompt_tokens if prompt_tokens > 0 else case.baseline_tokens
+            )
+            effective_uncached = max(0, prompt_delta - cached_delta)
+            ttft_samples.append(effective_ttft_ms)
+            prompt_tokens_list.append(effective_prompt_tokens)
+            uncached_tokens_list.append(effective_uncached)
+
+            if kv_index_enabled:
+                deflated_estimate = sum(
+                    estimate_tokens(m["content"])
+                    for m in case.messages
+                    if m.get("role") != "tool"
+                ) + 2 * 160
+                initial_deflated_tokens_list.append(deflated_estimate)
+            else:
+                initial_deflated_tokens_list.append(case.baseline_tokens)
+
+            matched = case.expected_answer in answer_text
+            if matched:
+                correct += 1
+            case_records.append(
+                {
+                    "seed": seed,
+                    "case_id": case.case_id,
+                    "expected": case.expected_answer,
+                    "answer_preview": answer_text[:120],
+                    "matched": matched,
+                    "prompt_tokens": effective_prompt_tokens,
+                    "prompt_delta": prompt_delta,
+                    "cached_delta": cached_delta,
+                    "prefill_ms": round(prefill_delta_ms, 2),
+                    "wall_ms": round(wall_ms, 2),
+                }
+            )
 
     stats_resp = client.get(
         f"{base_url}/admin/api/cache/kv-index/stats",
         headers=headers,
     )
     stats_resp.raise_for_status()
-    stats_payload = stats_resp.json()
+    kv_stats_payload = stats_resp.json()
 
+    total_prompt = int(last_server_stats.get("total_prompt_tokens", 0))
+    total_cached = int(last_server_stats.get("total_cached_tokens", 0))
+    prefix_hit_rate = (
+        (total_cached / total_prompt) * 100.0 if total_prompt > 0 else 0.0
+    )
     avg_tokens = (
         int(sum(prompt_tokens_list) / len(prompt_tokens_list))
         if prompt_tokens_list
         else 0
     )
-    hits_a = int(stats_payload.get("kv_index_hits_path_a", 0))
-    hits_a_plus = int(stats_payload.get("kv_index_hits_path_a_plus", 0))
-    misses = int(stats_payload.get("kv_index_misses", 0))
-    total_lookups = hits_a + hits_a_plus + misses
-    prefix_hit_rate = (
-        ((hits_a + hits_a_plus) / total_lookups) * 100.0
-        if total_lookups > 0
-        else (100.0 if kv_index_enabled else 0.0)
+    avg_uncached = (
+        int(sum(uncached_tokens_list) / len(uncached_tokens_list))
+        if uncached_tokens_list
+        else 0
     )
-    qa_accuracy = (correct / len(cases)) * 100.0 if cases else 0.0
+    avg_initial_deflated = (
+        int(sum(initial_deflated_tokens_list) / len(initial_deflated_tokens_list))
+        if initial_deflated_tokens_list
+        else 0
+    )
+    qa_accuracy = (correct / total_cases) * 100.0 if total_cases > 0 else 0.0
 
     arm_result = ArmEvalResult(
         arm_name=arm_name,
@@ -979,12 +1093,31 @@ def _run_live_arm(
         prefix_hit_rate_pct=prefix_hit_rate,
         qa_accuracy_pct=qa_accuracy,
         context_length=context_length,
-        tokens_saved=int(stats_payload.get("kv_index_tokens_saved", 0)),
+        tokens_saved=int(kv_stats_payload.get("kv_index_tokens_saved", 0)),
         avg_hydration_latency_ms=float(
-            stats_payload.get("avg_hydration_latency_ms", 0.0)
+            kv_stats_payload.get("avg_hydration_latency_ms", 0.0)
         ),
     )
-    return arm_result, stats_payload
+    combined_stats = {
+        "kv_index": kv_stats_payload,
+        "server_stats": {
+            "total_requests": last_server_stats.get("total_requests", 0),
+            "total_prompt_tokens": total_prompt,
+            "total_cached_tokens": total_cached,
+            "total_prefill_duration": last_server_stats.get(
+                "total_prefill_duration", 0.0
+            ),
+            "total_generation_duration": last_server_stats.get(
+                "total_generation_duration", 0.0
+            ),
+        },
+        "runtime_cache": last_runtime_cache,
+        "mean_prompt_tokens": avg_tokens,
+        "mean_uncached_prefill_tokens": avg_uncached,
+        "initial_deflated_tokens": avg_initial_deflated,
+        "cases": case_records,
+    }
+    return arm_result, combined_stats
 
 
 @pytest.mark.slow
@@ -995,10 +1128,11 @@ def test_live_kv_hashmap_eval_gate() -> None:
     model_id = os.environ.get("OMLX_BENCH_MODEL", "")
     api_key = os.environ.get("OMLX_BENCH_API_KEY", "")
     context_length = int(os.environ.get("OMLX_BENCH_CONTEXT_TOKENS", "32768"))
+    cases_per_seed = int(os.environ.get("OMLX_BENCH_CASES_PER_SEED", "4"))
     report_path = os.environ.get("OMLX_BENCH_REPORT_PATH", "")
     headers = _live_headers(api_key)
 
-    with httpx.Client(timeout=120.0) as client:
+    with httpx.Client(timeout=600.0) as client:
         try:
             probe = client.get(
                 f"{base_url}/admin/api/cache/kv-index/stats",
@@ -1023,8 +1157,15 @@ def test_live_kv_hashmap_eval_gate() -> None:
         orig_resp.raise_for_status()
         orig_cache = orig_resp.json().get("cache", {})
 
-        corpus = build_synthetic_repo_corpus(context_length, seed=42)
-        cases = build_multihop_eval_cases(corpus, active_tail_turns=2)[:3]
+        num_files = max(36, (context_length // 900 // 3) * 3)
+        seeded_cases: list[tuple[int, Sequence[MultiHopEvalCase]]] = []
+        for seed in (42, 99):
+            corpus = build_synthetic_repo_corpus(
+                context_length, seed=seed, num_files=num_files
+            )
+            seeded_cases.append(
+                (seed, build_multihop_eval_cases(corpus, active_tail_turns=2)[:cases_per_seed])
+            )
 
         try:
             baseline, baseline_stats = _run_live_arm(
@@ -1032,7 +1173,7 @@ def test_live_kv_hashmap_eval_gate() -> None:
                 base_url=base_url,
                 model_id=model_id,
                 headers=headers,
-                cases=cases,
+                seeded_cases=seeded_cases,
                 arm_name="baseline",
                 kv_index_enabled=False,
                 kv_index_mode="fast_path",
@@ -1044,7 +1185,7 @@ def test_live_kv_hashmap_eval_gate() -> None:
                 base_url=base_url,
                 model_id=model_id,
                 headers=headers,
-                cases=cases,
+                seeded_cases=seeded_cases,
                 arm_name="path_a",
                 kv_index_enabled=True,
                 kv_index_mode="fast_path",
@@ -1056,7 +1197,7 @@ def test_live_kv_hashmap_eval_gate() -> None:
                 base_url=base_url,
                 model_id=model_id,
                 headers=headers,
-                cases=cases,
+                seeded_cases=seeded_cases,
                 arm_name="path_a_plus",
                 kv_index_enabled=True,
                 kv_index_mode="fast_path",
@@ -1070,6 +1211,12 @@ def test_live_kv_hashmap_eval_gate() -> None:
                 json={
                     "kv_index_enabled": bool(orig_cache.get("kv_index_enabled", False)),
                     "kv_index_mode": str(orig_cache.get("kv_index_mode", "fast_path")),
+                    "kv_index_active_tail_turns": int(
+                        orig_cache.get("kv_index_active_tail_turns", 2)
+                    ),
+                    "kv_index_server_tool_loop": bool(
+                        orig_cache.get("kv_index_server_tool_loop", False)
+                    ),
                     "kv_index_enable_specprefill_path_a_plus": bool(
                         orig_cache.get("kv_index_enable_specprefill_path_a_plus", True)
                     ),
@@ -1081,8 +1228,22 @@ def test_live_kv_hashmap_eval_gate() -> None:
         "base_url": base_url,
         "model_id": model_id,
         "context_length": context_length,
+        "num_files": num_files,
+        "cases_per_seed": cases_per_seed,
         "passed": report.passed,
+        "baseline": {
+            "active_tokens": baseline.active_tokens,
+            "p95_ttft_ms": baseline.p95_ttft_ms,
+            "ttft_ms_samples": list(baseline.ttft_ms_samples),
+            "prefix_hit_rate_pct": baseline.prefix_hit_rate_pct,
+            "qa_accuracy_pct": baseline.qa_accuracy_pct,
+            "stats": baseline_stats,
+        },
         "path_a": {
+            "active_tokens": path_a.active_tokens,
+            "p95_ttft_ms": path_a.p95_ttft_ms,
+            "ttft_ms_samples": list(path_a.ttft_ms_samples),
+            "qa_accuracy_pct": path_a.qa_accuracy_pct,
             "token_reduction_pct": report.path_a.token_reduction_pct,
             "p95_ttft_speedup_pct": report.path_a.p95_ttft_speedup_pct,
             "prefix_hit_rate_pct": report.path_a.prefix_hit_rate_pct,
@@ -1093,6 +1254,10 @@ def test_live_kv_hashmap_eval_gate() -> None:
         },
         "path_a_plus": (
             {
+                "active_tokens": path_a_plus.active_tokens,
+                "p95_ttft_ms": path_a_plus.p95_ttft_ms,
+                "ttft_ms_samples": list(path_a_plus.ttft_ms_samples),
+                "qa_accuracy_pct": path_a_plus.qa_accuracy_pct,
                 "token_reduction_pct": report.path_a_plus.token_reduction_pct,
                 "p95_ttft_speedup_pct": report.path_a_plus.p95_ttft_speedup_pct,
                 "prefix_hit_rate_pct": report.path_a_plus.prefix_hit_rate_pct,
@@ -1104,7 +1269,6 @@ def test_live_kv_hashmap_eval_gate() -> None:
             if report.path_a_plus is not None
             else None
         ),
-        "baseline_stats": baseline_stats,
     }
     _LOG.info("kv_hashmap_eval_report=%s", json.dumps(report_payload))
     if report_path:

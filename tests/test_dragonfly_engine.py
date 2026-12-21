@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import re
 import tomllib
 from pathlib import Path
@@ -33,6 +34,8 @@ from omlx.cache.kv_index_runtime import (
     set_kv_index_runtime,
 )
 from omlx.cache.paged_cache import compute_block_hash
+from omlx import server as omlx_server
+from omlx.engine.base import GenerationOutput
 from omlx.engine.batched import BatchedEngine
 from omlx.engine.vlm import VLMBatchedEngine
 from omlx.model_settings import ModelSettings as PerModelSettings
@@ -975,3 +978,154 @@ def test_kv_index_disabled_passthrough_and_inline_expand(tmp_path: Path):
     assert expanded[0]["content"] == "keep [expand:sha256:expand0000000001] raw"
     assert expanded[1]["content"] == "tail EXPANDED_VALUE"
     index.close()
+
+
+def test_kv_lookup_multihop_server_tool_loop_and_gemma4_dict_args(tmp_path: Path):
+    index = KVHashMapIndex(
+        db_path=tmp_path / "kv_multihop.db",
+        blob_dir=tmp_path / "blobs",
+        enabled=True,
+    )
+    for key, text in (
+        ("sha256:hop1000000000001", "NEXT=sha256:hop2000000000002"),
+        ("sha256:hop2000000000002", "NEXT=sha256:hop3000000000003"),
+        ("sha256:hop3000000000003", "CALIBRATION=FINAL_NEEDLE"),
+    ):
+        index.put(
+            KVIndexEntry(
+                key=key,
+                key_kind="content_chunk",
+                summary_stub=f"[kv:{key} | hop | 8t]",
+                token_count=8,
+                disk_text_ref=DiskTextRef(kind="blob", ref_or_path=""),
+                session_id="sess-mh",
+            ),
+            raw_text=text,
+            path_a=True,
+        )
+    runtime = KVIndexRuntime(index=index, resolver=StubResolver(index=index))
+    gs = GlobalSettings(base_path=tmp_path)
+    gs.auth.allow_unauthenticated_inference = True
+    gs.cache.kv_index_enabled = True
+    gs.cache.kv_index_server_tool_loop = True
+    gs.cache.kv_index_max_lookups_per_turn = 4
+
+    class _ToolTokenizer:
+        has_tool_calling = True
+        tool_call_start = None
+        tool_call_end = None
+        tool_parser = None
+        chat_template = "{% if role == 'tool' %}{{ tool_calls }}{% endif %}"
+        vocab_size = 32000
+        name_or_path = "gemma-4-test"
+
+        def encode(self, text: str, add_special_tokens: bool = False):
+            return [10] * max(1, len(text.split()))
+
+        def apply_chat_template(self, messages, tokenize=False, **_kwargs):
+            return " ".join(str(m.get("content") or "") for m in messages)
+
+    seen_messages: list[list[dict]] = []
+    hop_keys = [
+        "sha256:hop1000000000001",
+        "sha256:hop2000000000002",
+        "sha256:hop3000000000003",
+    ]
+
+    class _FakeMultiHopEngine:
+        tokenizer = _ToolTokenizer()
+        model_type = "gemma4_unified"
+        supports_logprobs = False
+        is_diffusion_model = False
+        specprefill_draft_path = None
+        is_running = True
+
+        async def start(self):
+            return None
+
+        async def preflight_chat(self, _messages, **_kwargs):
+            return None
+
+        def count_tokens(self, _messages, **_kwargs):
+            return 16
+
+        def count_chat_tokens(self, *_args, **_kwargs):
+            return 16
+
+        async def chat(self, messages, **_kwargs):
+            seen_messages.append([dict(m) for m in messages])
+            hop_idx = len(seen_messages) - 1
+            if hop_idx < len(hop_keys):
+                return GenerationOutput(
+                    text="",
+                    finish_reason="tool_calls",
+                    prompt_tokens=32 + hop_idx * 8,
+                    completion_tokens=10,
+                    cached_tokens=16,
+                    tool_calls=[
+                        {
+                            "id": f"call_{hop_idx}",
+                            "name": "kv_lookup",
+                            "arguments": json.dumps({"keys": [hop_keys[hop_idx]]}),
+                        }
+                    ],
+                )
+            return GenerationOutput(
+                text="FINAL_NEEDLE",
+                finish_reason="stop",
+                prompt_tokens=64,
+                completion_tokens=4,
+                cached_tokens=48,
+            )
+
+    fake_engine = _FakeMultiHopEngine()
+    async def _noop_async():
+        return None
+
+    fake_pool = SimpleNamespace(
+        _entries={},
+        get_entry=lambda _m: None,
+        resolve_model_id=lambda m, *_a, **_kw: m,
+        preload_pinned_models=_noop_async,
+        shutdown=_noop_async,
+    )
+
+    async def _fake_get_engine(_model, lease=None, allow_embedding=False):
+        return fake_engine
+
+    prev_gs = omlx_server._server_state.global_settings
+    prev_pool = omlx_server._server_state.engine_pool
+    omlx_server._server_state.global_settings = gs
+    omlx_server._server_state.engine_pool = fake_pool
+    set_kv_index_runtime(runtime)
+    try:
+        with (
+            patch.object(omlx_server, "get_engine_for_model", _fake_get_engine),
+            patch.object(omlx_server, "validate_context_window", lambda *_a, **_kw: None),
+            TestClient(omlx_server.app) as client,
+        ):
+            resp = client.post(
+                "/v1/chat/completions",
+                headers={"X-oMLX-Session-Id": "sess-mh"},
+                json={
+                    "model": "gemma-4-12B-it-oQ4e-mtp",
+                    "messages": [{"role": "user", "content": "Follow hop chain"}],
+                    "max_tokens": 64,
+                    "stream": False,
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            assert body["choices"][0]["message"]["content"] == "FINAL_NEEDLE"
+            assert len(seen_messages) == 4
+            for hop_num in range(1, 4):
+                assistant_msg = seen_messages[hop_num][-2]
+                assert assistant_msg["role"] == "assistant"
+                args = assistant_msg["tool_calls"][0]["function"]["arguments"]
+                assert isinstance(args, dict)
+                assert args == {"keys": [hop_keys[hop_num - 1]]}
+    finally:
+        omlx_server._server_state.global_settings = prev_gs
+        omlx_server._server_state.engine_pool = prev_pool
+        set_kv_index_runtime(None)
+        index.close()

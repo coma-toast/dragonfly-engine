@@ -211,6 +211,8 @@ from .api.tool_calling import (
     sanitize_tool_call_markup,
 )
 from .api.utils import (
+    _chat_template_supports_tool_role,
+    _try_parse_json,
     clean_special_tokens,
     detect_and_strip_partial,
     extract_multimodal_content,
@@ -2347,6 +2349,7 @@ def _build_kv_lookup_followup(
     resolved_model: str | None,
     project_path: str,
     session_id: str,
+    parse_arguments_as_dict: bool = False,
 ) -> tuple[list[dict], dict]:
     runtime = get_kv_index_runtime()
     lookup_msgs = execute_kv_lookup_tool_calls(
@@ -2356,9 +2359,34 @@ def _build_kv_lookup_followup(
         project_path=project_path,
         model_id=resolved_model or "",
     )
-    serialized_calls = [
-        tc.model_dump() if hasattr(tc, "model_dump") else tc for tc in tool_calls
-    ]
+    serialized_calls = []
+    for tc in tool_calls:
+        if hasattr(tc, "model_dump"):
+            raw_call = tc.model_dump()
+        elif isinstance(tc, dict):
+            raw_call = dict(tc)
+        else:
+            fn_obj = getattr(tc, "function", None)
+            raw_call = {
+                "id": str(getattr(tc, "id", "") or ""),
+                "type": "function",
+                "function": {
+                    "name": str(getattr(fn_obj, "name", "") or ""),
+                    "arguments": str(getattr(fn_obj, "arguments", "{}") or "{}"),
+                },
+            }
+        fn = raw_call.get("function")
+        if isinstance(fn, dict):
+            fn_copy = dict(fn)
+            raw_args = fn_copy.get("arguments", "{}")
+            if parse_arguments_as_dict and isinstance(raw_args, str):
+                fn_copy["arguments"] = _try_parse_json(raw_args)
+            raw_call = {
+                "id": str(raw_call.get("id") or ""),
+                "type": str(raw_call.get("type") or "function"),
+                "function": fn_copy,
+            }
+        serialized_calls.append(raw_call)
     followup_messages = [
         *base_messages,
         {
@@ -5733,7 +5761,12 @@ async def create_chat_completion(
 
             loop_messages = messages
             loop_kwargs = chat_kwargs
-            for _hop in range(2):
+            max_kv_hops = (
+                max(1, kv_cfg.max_lookups_per_turn)
+                if (kv_cfg.enabled and kv_cfg.server_tool_loop)
+                else 0
+            )
+            for _hop in range(max_kv_hops + 1):
                 output = await engine.chat(messages=loop_messages, **loop_kwargs)
 
                 elapsed = time.perf_counter() - start_time
@@ -5831,8 +5864,19 @@ async def create_chat_completion(
                         raise _ToolCallGenerationError(failure["error"])
                     cleaned_thinking = extraction.cleaned_thinking
 
+                # Reverse Gemma 4 parameter renaming (param_description -> description)
+                if tool_calls and "gemma" in (resolved_model or "").lower():
+                    for tc in tool_calls:
+                        if tc.function and tc.function.arguments:
+                            try:
+                                args = json.loads(tc.function.arguments)
+                                args = restore_gemma4_param_names(args)
+                                tc.function.arguments = json.dumps(args, ensure_ascii=False)
+                            except (json.JSONDecodeError, AttributeError):
+                                pass
+
                 if (
-                    _hop == 0
+                    _hop < max_kv_hops
                     and kv_cfg.enabled
                     and kv_cfg.server_tool_loop
                     and is_kv_lookup_only_tool_calls(tool_calls)
@@ -5845,6 +5889,9 @@ async def create_chat_completion(
                         resolved_model=resolved_model,
                         project_path=kv_project_path,
                         session_id=kv_session_id,
+                        parse_arguments_as_dict=_chat_template_supports_tool_role(
+                            engine.tokenizer
+                        ),
                     )
                     continue
                 break
@@ -5856,17 +5903,6 @@ async def create_chat_completion(
                 )
                 if not is_valid:
                     logger.warning(f"JSON validation failed: {error}")
-
-            # Reverse Gemma 4 parameter renaming (param_description -> description)
-            if tool_calls and "gemma" in (resolved_model or "").lower():
-                for tc in tool_calls:
-                    if tc.function and tc.function.arguments:
-                        try:
-                            args = json.loads(tc.function.arguments)
-                            args = restore_gemma4_param_names(args)
-                            tc.function.arguments = json.dumps(args, ensure_ascii=False)
-                        except (json.JSONDecodeError, AttributeError):
-                            pass
 
             # A length stop can cut a later call, so it wins over tool_calls.
             finish_reason = (
@@ -9529,7 +9565,12 @@ async def create_response(
             start_time = time.perf_counter()
             loop_messages = messages
             loop_kwargs = chat_kwargs
-            for _hop in range(2):
+            max_kv_hops = (
+                max(1, kv_cfg.max_lookups_per_turn)
+                if (kv_cfg.enabled and kv_cfg.server_tool_loop)
+                else 0
+            )
+            for _hop in range(max_kv_hops + 1):
                 output = await engine.chat(messages=loop_messages, **loop_kwargs)
 
                 elapsed = time.perf_counter() - start_time
@@ -9608,8 +9649,20 @@ async def create_response(
                         raise _ToolCallGenerationError(failure["error"])
                     cleaned_thinking = extraction.cleaned_thinking
 
+                # Reverse Gemma 4 parameter renaming
+                if tool_calls and "gemma" in (resolved_model or "").lower():
+                    for tc in tool_calls:
+                        fn = getattr(tc, "function", None)
+                        if fn and fn.arguments:
+                            try:
+                                args = json.loads(fn.arguments)
+                                args = restore_gemma4_param_names(args)
+                                fn.arguments = json.dumps(args, ensure_ascii=False)
+                            except (json.JSONDecodeError, AttributeError):
+                                pass
+
                 if (
-                    _hop == 0
+                    _hop < max_kv_hops
                     and kv_cfg.enabled
                     and kv_cfg.server_tool_loop
                     and is_kv_lookup_only_tool_calls(tool_calls)
@@ -9622,21 +9675,12 @@ async def create_response(
                         resolved_model=resolved_model,
                         project_path=kv_project_path,
                         session_id=kv_session_id,
+                        parse_arguments_as_dict=_chat_template_supports_tool_role(
+                            engine.tokenizer
+                        ),
                     )
                     continue
                 break
-
-            # Reverse Gemma 4 parameter renaming
-            if tool_calls and "gemma" in (resolved_model or "").lower():
-                for tc in tool_calls:
-                    fn = getattr(tc, "function", None)
-                    if fn and fn.arguments:
-                        try:
-                            args = json.loads(fn.arguments)
-                            args = restore_gemma4_param_names(args)
-                            fn.arguments = json.dumps(args, ensure_ascii=False)
-                        except (json.JSONDecodeError, AttributeError):
-                            pass
 
             # Process response_format if specified
             if response_format and not tool_calls:
