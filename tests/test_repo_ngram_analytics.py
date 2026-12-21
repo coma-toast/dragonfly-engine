@@ -503,3 +503,63 @@ def test_rich_performance_adaptive_verdict_and_top_text_decoding(tmp_path: Path)
         assert stats["totals"]["top_entries"][0]["key_text"].startswith("t")
         assert stats["repos"][0]["top_entries"][0]["key_text"].startswith("t")
     repo_ngram.release_model(model)
+
+
+def test_session_suffix_comparison_aggregation_persistence_and_reset(tmp_path):
+    clock = _FakeClock()
+    cfg = RepoNgramConfig(cache_dir=tmp_path, persist=True)
+    mgr = RepoNgramManager(clock=clock)
+    table = mgr.get_or_create("overlay-repo", "vk-sess", config=cfg)
+
+    table.record_request_summary(
+        {
+            "completion_tokens": 120,
+            "generation_duration": 1.5,
+            "session_suffix_cycles": 4,
+            "session_suffix_drafted": 60,
+            "session_suffix_accepted": 24,
+            "session_suffix_full_accepts": 1,
+            "mtp_head_cycles": 10,
+            "mtp_head_drafted": 70,
+            "mtp_head_accepted": 20,
+        }
+    )
+
+    comp = table.analytics()["comparison"]
+    assert comp["session_suffix_cycles"] == 4
+    assert comp["session_suffix_drafted"] == 60
+    assert comp["session_suffix_accepted"] == 24
+    assert comp["session_suffix_full_accepts"] == 1
+    assert comp["session_suffix_accept_rate"] == 0.4
+    assert comp["session_suffix_avg_per_cycle"] == 6.0
+    assert comp["delta_session_tok_per_cycle_vs_mtp"] == 4.0
+
+    table.save()
+    reloaded = RepoNgramTable.load("overlay-repo", "vk-sess", config=cfg, clock=clock)
+    reloaded_comp = reloaded.analytics()["comparison"]
+    assert reloaded_comp["session_suffix_cycles"] == 4
+    assert reloaded_comp["session_suffix_drafted"] == 60
+    assert reloaded_comp["session_suffix_accepted"] == 24
+    assert reloaded_comp["session_suffix_full_accepts"] == 1
+    assert reloaded_comp["session_suffix_accept_rate"] == 0.4
+    assert reloaded_comp["session_suffix_avg_per_cycle"] == 6.0
+    assert reloaded_comp["delta_session_tok_per_cycle_vs_mtp"] == 4.0
+
+    summary_comp = mgr.analytics_summary()["totals"]["comparison"]
+    assert summary_comp["session_suffix_cycles"] == 4
+    assert summary_comp["session_suffix_drafted"] == 60
+    assert summary_comp["session_suffix_accepted"] == 24
+    assert summary_comp["session_suffix_full_accepts"] == 1
+    assert summary_comp["session_suffix_accept_rate"] == 0.4
+    assert summary_comp["session_suffix_avg_per_cycle"] == 6.0
+    assert summary_comp["delta_session_tok_per_cycle_vs_mtp"] == 4.0
+
+    table.reset_analytics()
+    reset_comp = table.analytics()["comparison"]
+    assert reset_comp["session_suffix_cycles"] == 0
+    assert reset_comp["session_suffix_drafted"] == 0
+    assert reset_comp["session_suffix_accepted"] == 0
+    assert reset_comp["session_suffix_full_accepts"] == 0
+    assert reset_comp["session_suffix_accept_rate"] == 0.0
+    assert reset_comp["session_suffix_avg_per_cycle"] == 0.0
+    assert reset_comp["delta_session_tok_per_cycle_vs_mtp"] == 0.0
