@@ -28,6 +28,7 @@ COMPACTION_DRAFT_I18N_KEYS = {
     "settings.compaction_draft.scope_repo",
     "settings.compaction_draft.session_ttl_s",
     "settings.compaction_draft.session_ttl_s_hint",
+    "settings.compaction_draft.ssd_wear_note",
     "status.compaction_draft.title",
     "status.compaction_draft.active_overlays",
     "status.compaction_draft.session_suffix_accepted",
@@ -75,6 +76,8 @@ def test_settings_template_renders_experimental_compaction_draft_section_off_and
         assert 'value="session"' in rendered
         assert 'value="repo"' in rendered
         assert "globalSettings.compaction_draft.compaction_draft_session_ttl_s" in rendered
+        assert "SSD wear:" in rendered
+        assert "Hot Cache Only" in rendered
 
 
 def test_status_template_binds_session_suffix_and_tier2_counters():

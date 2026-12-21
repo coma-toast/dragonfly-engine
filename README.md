@@ -204,6 +204,20 @@ Handles concurrent requests through mlx-lm's BatchGenerator. Max concurrent requ
 
 Runs smaller context models with Claude Code by reporting the model's real context window to auto-compact instead of scaling token counts, and SSE keep-alive prevents read timeouts during long prefill.
 
+### Experimental Compaction Draft & SSD Wear
+
+Compaction Draft adds an opt-in Tier 1b CPU suffix-array overlay (`session_suffix`) so speculative decoding keeps hitting compacted coding context right after compaction. It defaults to off.
+
+Where to turn it on:
+- **oMLX Admin Dashboard (`/admin`) -> Settings -> Compaction Draft** (plus per-model override)
+- **Dragonfly Dashboard (`:7830`) -> Analytics -> Compaction Draft** (or **Settings -> Feature Flags**: `compaction_draft_prewarm`, `compaction_draft_tier2`)
+
+| Feature | Decode-time SSD writes | Event / idle SSD writes | Disk cap | Typical daily writes | SSD wear impact |
+|---|---|---|---|---|---|
+| **Tier 1b (`compaction_draft_enabled`)** | None (RAM numpy arrays only) | ~0.3-2 MiB JSON only on compaction/handoff (1.5 s debounced + SHA-256 deduped) or 17th-session LRU eviction | <= 64 MiB (32 files) in `~/.omlx/cache/session_suffix/` | < 100 MB/day (~9-36 GB/year) | Negligible (< 0.01% of 600-1,200 TBW/year) |
+| **Tier 2 (`compaction_draft_tier2_enabled`, experimental)** | Bounded FIFO ring spool for rejected verify features | ~8-16 MiB DFlash LoRA checkpoints during >= 30 s idle windows | <= 128 MiB/repo, 512 MiB global in `~/.omlx/cache/compaction_draft/` | ~0.5-4 GB/day heavy use | Moderate, bounded (~0.03%-0.25%/year of 600 TBW); leave off for minimal wear |
+| **Cold SSD KV Cache (`Hot Cache Only` off)** | Paged safetensors block offload when RAM hot cache fills | Persisted across restarts | Configured `ssd_cache_max_size` | ~10x-50x higher than Compaction Draft | Highest; enable **Settings -> Cache -> Hot Cache Only** to eliminate KV cache SSD writes |
+
 ### Multi-Model Serving
 
 Load LLMs, VLMs, embedding models, and rerankers within the same server. Models are managed through a combination of automatic and manual controls:

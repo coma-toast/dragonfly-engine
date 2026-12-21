@@ -767,6 +767,7 @@
   "settings.compaction_draft.scope_repo": "Repo",
   "settings.compaction_draft.session_ttl_s": "Session Overlay TTL (seconds)",
   "settings.compaction_draft.session_ttl_s_hint": "How long idle Tier 1b session_suffix overlays remain active before expiring.",
+  "settings.compaction_draft.ssd_wear_note": "SSD wear: Tier 1b runs in RAM during decode and snapshots only on compaction (< 100 MB/day). Tier 2 writes a bounded .safetensors ring spool + idle LoRA checkpoints (~0.5-4 GB/day). For zero KV cache SSD writes, enable Cache -> Hot Cache Only.",
   "status.compaction_draft.title": "Compaction Draft (session_suffix)",
   "status.compaction_draft.active_overlays": "Active Overlays",
   "status.compaction_draft.session_suffix_accepted": "session_suffix Accepted",
