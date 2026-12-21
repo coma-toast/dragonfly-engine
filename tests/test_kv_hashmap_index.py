@@ -300,6 +300,7 @@ class TestSecretExclusionRedactionAndLRU:
             max_entries=3,
             max_meta_bytes=4096,
         )
+        base_ts = time.time() - 100.0
         for i in range(3):
             text = f"chunk payload {i}"
             k = make_chunk_key(text)
@@ -310,8 +311,8 @@ class TestSecretExclusionRedactionAndLRU:
                     summary_stub=format_summary_stub(k, f"c{i}", 5),
                     token_count=5,
                     disk_text_ref=DiskTextRef(kind="blob", ref_or_path=""),
-                    created_at=100.0 + i,
-                    last_accessed_at=100.0 + i,
+                    created_at=base_ts + i,
+                    last_accessed_at=base_ts + i,
                 ),
                 raw_text=text,
             )
@@ -319,7 +320,7 @@ class TestSecretExclusionRedactionAndLRU:
         k0 = make_chunk_key("chunk payload 0")
         k1 = make_chunk_key("chunk payload 1")
         k2 = make_chunk_key("chunk payload 2")
-        assert index.get(k0, now=200.0) is not None
+        assert index.get(k0, now=base_ts + 50.0) is not None
 
         text3 = "chunk payload 3"
         k3 = make_chunk_key(text3)
@@ -330,8 +331,8 @@ class TestSecretExclusionRedactionAndLRU:
                 summary_stub=format_summary_stub(k3, "c3", 5),
                 token_count=5,
                 disk_text_ref=DiskTextRef(kind="blob", ref_or_path=""),
-                created_at=201.0,
-                last_accessed_at=201.0,
+                created_at=base_ts + 51.0,
+                last_accessed_at=base_ts + 51.0,
             ),
             raw_text=text3,
         )
@@ -356,13 +357,15 @@ class TestSecretExclusionRedactionAndLRU:
                     summary_stub=format_summary_stub(k, "x" * 60, 10),
                     token_count=10,
                     disk_text_ref=DiskTextRef(kind="ctx", ref_or_path=f"ctx_b_{i}"),
-                    created_at=1000.0 + i,
-                    last_accessed_at=1000.0 + i,
+                    created_at=base_ts + i,
+                    last_accessed_at=base_ts + i,
                 )
             )
         stats = byte_bounded.stats()
-        assert int(stats["meta_bytes"]) <= 700
-        assert int(stats["evictions"]) > 0
+        meta_bytes = stats["meta_bytes"]
+        evictions = stats["evictions"]
+        assert isinstance(meta_bytes, int) and meta_bytes <= 700
+        assert isinstance(evictions, int) and evictions > 0
         byte_bounded.close()
 
         bulk_index = KVHashMapIndex(
@@ -381,13 +384,13 @@ class TestSecretExclusionRedactionAndLRU:
                     summary_stub=f"[kv:{k} | fn_{i} | 4t]",
                     token_count=4,
                     disk_text_ref=DiskTextRef(kind="ctx", ref_or_path=f"r{i}"),
-                    created_at=float(i + 1),
-                    last_accessed_at=float(i + 1),
+                    created_at=base_ts + i,
+                    last_accessed_at=base_ts + i,
                 )
             )
         elapsed = time.monotonic() - start
         assert elapsed < 5.0
-        assert int(bulk_index.stats()["entries"]) == 300
+        assert bulk_index.stats()["entries"] == 300
         bulk_index.close()
 
     def test_ssd_block_scoping_and_invalidation(self, tmp_path: Path) -> None:
@@ -423,7 +426,60 @@ class TestSecretExclusionRedactionAndLRU:
         removed = index.invalidate(repo_id="p1")
         assert removed == 1
         assert index.get(k) is None
+
+        k_file = make_sym_key("p2", "mod.fn")
+        file_p = tmp_path / "persisted.py"
+        file_src = "def fn():\n    return 1\n"
+        file_p.write_text(file_src, encoding="utf-8")
+        index.put(
+            KVIndexEntry(
+                key=k_file,
+                key_kind="ast_symbol",
+                summary_stub=format_summary_stub(k_file, "mod.fn", 8),
+                token_count=8,
+                disk_text_ref=DiskTextRef(
+                    kind="file_span",
+                    ref_or_path=str(file_p),
+                    start_line=1,
+                    end_line=2,
+                    content_sha256=_sha256(file_src),
+                ),
+                session_id="sess_persist",
+            )
+        )
         index.close()
+
+        reopened = KVHashMapIndex(db_path=tmp_path / "scope.db", enabled=True)
+        loaded = reopened.get(k_file)
+        assert loaded is not None
+        assert loaded.session_id == "sess_persist"
+        assert reopened.invalidate(file_path=str(file_p)) == 1
+        assert reopened.get(k_file) is None
+
+        k_sess = make_ctx_key("ctx_sess_1")
+        reopened.put(
+            KVIndexEntry(
+                key=k_sess,
+                key_kind="ctx_note",
+                summary_stub=format_summary_stub(k_sess, "sess", 4),
+                token_count=4,
+                disk_text_ref=DiskTextRef(kind="ctx", ref_or_path="ctx_sess_1"),
+                session_id="s_drop",
+            )
+        )
+        assert reopened.invalidate(session_id="s_drop") == 1
+        reopened.put(
+            KVIndexEntry(
+                key=make_ctx_key("ctx_all"),
+                key_kind="ctx_note",
+                summary_stub="[kv:ctx:ctx_all | all | 1t]",
+                token_count=1,
+                disk_text_ref=DiskTextRef(kind="ctx", ref_or_path="ctx_all"),
+            )
+        )
+        assert reopened.invalidate(clear_all=True) == 1
+        assert reopened.stats()["entries"] == 0
+        reopened.close()
 
 
 class TestStubResolverAndBridge:
@@ -491,7 +547,9 @@ class TestStubResolverAndBridge:
                 file_path=tmp_path / "e.safetensors",
                 file_size=120,
                 token_count=16,
+                created_at=1.0,
                 last_access=1.0,
+                num_layers=32,
             )
         )
         ssd_index.add(
@@ -500,7 +558,9 @@ class TestStubResolverAndBridge:
                 file_path=tmp_path / "a.safetensors",
                 file_size=120,
                 token_count=16,
+                created_at=2.0,
                 last_access=2.0,
+                num_layers=32,
             )
         )
         ssd_index.evict_until_size(150)
@@ -593,7 +653,7 @@ class TestStubResolverAndBridge:
 
         depth_res = resolver.resolve(["D0"])
         hydrated_d0 = depth_res.items["D0"].text
-        assert "L0 L1 L2 [expand:D3]" == hydrated_d0
+        assert hydrated_d0 == "L0 L1 L2 [expand:D3]"
         assert "SECRET_DEPTH_3_TEXT" not in hydrated_d0
         index.close()
 
@@ -688,9 +748,11 @@ class TestStubResolverAndBridge:
         real_sqlite_connect = sqlite3.connect
         opened_dbs: list[str] = []
 
-        def tracked_connect(database: object, *args: object, **kwargs: object):
+        def tracked_connect(
+            database: str, check_same_thread: bool = True
+        ) -> sqlite3.Connection:
             opened_dbs.append(str(database))
-            return real_sqlite_connect(str(database), *args, **kwargs)
+            return real_sqlite_connect(database, check_same_thread=check_same_thread)
 
         monkeypatch.setattr(sqlite3, "connect", tracked_connect)
 
