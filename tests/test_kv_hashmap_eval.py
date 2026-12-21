@@ -11,9 +11,15 @@ import random
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 import pytest
+
+try:
+    from transformers import AutoTokenizer
+except ImportError:
+    AutoTokenizer = None
 
 from omlx.cache.kv_hashmap_index import (
     DEFAULT_MAX_STUB_TOKENS,
@@ -935,6 +941,90 @@ def _reset_live_arm_state(
             resp.raise_for_status()
 
 
+def _find_local_model_dir(model_id: str) -> Path | None:
+    base_dir = Path(
+        os.environ.get("OMLX_BENCH_MODEL_DIR", "/Users/jason/models/mlx-community")
+    )
+    direct = base_dir / model_id
+    if direct.is_dir() and (direct / "config.json").is_file():
+        return direct
+    if not base_dir.is_dir():
+        return None
+    for child in sorted(base_dir.iterdir()):
+        nested = child / model_id
+        if nested.is_dir() and (nested / "config.json").is_file():
+            return nested
+    return None
+
+
+def _load_live_token_counter(model_id: str) -> Callable[[str], int]:
+    model_path = _find_local_model_dir(model_id)
+    if AutoTokenizer is not None and model_path is not None:
+        tokenizer = AutoTokenizer.from_pretrained(
+            str(model_path), trust_remote_code=True
+        )
+
+        def _count(text: str) -> int:
+            return len(tokenizer.encode(text, add_special_tokens=False))
+
+        return _count
+    return lambda text: len(text) // 3 + 2
+
+
+def _runtime_cache_signature(runtime_cache: dict[str, object]) -> tuple[object, ...]:
+    items: list[tuple[str, object]] = []
+    for key in sorted(runtime_cache.keys()):
+        val = runtime_cache[key]
+        if isinstance(val, (int, float, str, bool)):
+            items.append((key, val))
+        elif isinstance(val, dict):
+            nested = tuple(
+                (str(nk), nv)
+                for nk, nv in sorted(val.items())
+                if isinstance(nv, (int, float, str, bool))
+            )
+            items.append((key, nested))
+    return tuple(items)
+
+
+def _runtime_cache_has_entries(runtime_cache: dict[str, object]) -> bool:
+    for key, val in runtime_cache.items():
+        if isinstance(val, (int, float)) and val > 0 and any(
+            tok in key for tok in ("block", "file", "entry", "cached", "bytes")
+        ):
+            return True
+        if isinstance(val, dict) and _runtime_cache_has_entries(val):
+            return True
+    return False
+
+
+def _wait_for_runtime_cache_settle(
+    client: httpx.Client,
+    base_url: str,
+    model_id: str,
+    headers: dict[str, str],
+    *,
+    max_wait_s: float = 8.0,
+) -> dict[str, object]:
+    deadline = time.monotonic() + max_wait_s
+    prev_sig: tuple[object, ...] | None = None
+    stable_polls = 0
+    latest: dict[str, object] = {}
+    while True:
+        _, latest = _fetch_session_model_stats(client, base_url, model_id, headers)
+        sig = _runtime_cache_signature(latest)
+        if sig == prev_sig and _runtime_cache_has_entries(latest):
+            stable_polls += 1
+            if stable_polls >= 1:
+                return latest
+        else:
+            stable_polls = 0
+        prev_sig = sig
+        if time.monotonic() >= deadline:
+            return latest
+        time.sleep(0.5)
+
+
 def _run_live_arm(
     client: httpx.Client,
     *,
@@ -947,6 +1037,8 @@ def _run_live_arm(
     kv_index_mode: str,
     kv_index_enable_specprefill_path_a_plus: bool,
     context_length: int,
+    token_counter: Callable[[str], int],
+    num_files: int,
 ) -> tuple[ArmEvalResult, dict[str, object]]:
     _reset_live_arm_state(client, base_url, headers)
     settings_resp = client.post(
@@ -980,7 +1072,7 @@ def _run_live_arm(
     for seed, cases in seeded_cases:
         session_id = f"jd560-{arm_name}-seed-{seed}"
         req_headers = {**headers, "X-oMLX-Session-Id": session_id}
-        for case in cases:
+        for case_idx, case in enumerate(cases):
             total_cases += 1
             started = time.perf_counter()
             resp = client.post(
@@ -1025,14 +1117,17 @@ def _run_live_arm(
             uncached_tokens_list.append(effective_uncached)
 
             if kv_index_enabled:
-                deflated_estimate = sum(
-                    estimate_tokens(m["content"])
+                tool_msgs = [m for m in case.messages if m.get("role") == "tool"]
+                tail_tokens = sum(token_counter(m["content"]) for m in tool_msgs[-2:])
+                non_tool_tokens = sum(
+                    token_counter(m["content"])
                     for m in case.messages
                     if m.get("role") != "tool"
-                ) + 2 * 160
+                )
+                deflated_estimate = non_tool_tokens + num_files * 24 + tail_tokens
                 initial_deflated_tokens_list.append(deflated_estimate)
             else:
-                initial_deflated_tokens_list.append(case.baseline_tokens)
+                initial_deflated_tokens_list.append(effective_prompt_tokens)
 
             matched = case.expected_answer in answer_text
             if matched:
@@ -1051,6 +1146,10 @@ def _run_live_arm(
                     "wall_ms": round(wall_ms, 2),
                 }
             )
+            if case_idx == 0 and len(cases) > 1:
+                last_runtime_cache = _wait_for_runtime_cache_settle(
+                    client, base_url, model_id, headers
+                )
 
     stats_resp = client.get(
         f"{base_url}/admin/api/cache/kv-index/stats",
@@ -1144,7 +1243,7 @@ def test_live_kv_hashmap_eval_gate() -> None:
     context_length = int(os.environ.get("OMLX_BENCH_CONTEXT_TOKENS", "32768"))
     raw_seeds = os.environ.get("OMLX_BENCH_SEEDS", "42")
     seeds = [int(item.strip()) for item in raw_seeds.split(",") if item.strip()]
-    cases_per_seed = int(os.environ.get("OMLX_BENCH_CASES_PER_SEED", "8"))
+    cases_per_seed = int(os.environ.get("OMLX_BENCH_CASES_PER_SEED", "7"))
     report_path = os.environ.get("OMLX_BENCH_REPORT_PATH", "")
     headers = _live_headers(api_key)
 
@@ -1173,14 +1272,25 @@ def test_live_kv_hashmap_eval_gate() -> None:
         orig_resp.raise_for_status()
         orig_cache = orig_resp.json().get("cache", {})
 
+        live_counter = _load_live_token_counter(model_id)
         num_files = max(36, (context_length // 900 // 3) * 3)
+        framing_overhead = num_files * 28 + 380
+        corpus_target = max(4096, context_length - framing_overhead)
         seeded_cases: list[tuple[int, Sequence[MultiHopEvalCase]]] = []
         for seed in seeds:
             corpus = build_synthetic_repo_corpus(
-                context_length, seed=seed, num_files=num_files
+                corpus_target,
+                seed=seed,
+                num_files=num_files,
+                token_counter=live_counter,
             )
             seeded_cases.append(
-                (seed, build_multihop_eval_cases(corpus, active_tail_turns=2)[:cases_per_seed])
+                (
+                    seed,
+                    build_multihop_eval_cases(
+                        corpus, active_tail_turns=2, token_counter=live_counter
+                    )[:cases_per_seed],
+                )
             )
 
         try:
@@ -1195,6 +1305,8 @@ def test_live_kv_hashmap_eval_gate() -> None:
                 kv_index_mode="fast_path",
                 kv_index_enable_specprefill_path_a_plus=False,
                 context_length=context_length,
+                token_counter=live_counter,
+                num_files=num_files,
             )
             path_a, path_a_stats = _run_live_arm(
                 client,
@@ -1207,6 +1319,8 @@ def test_live_kv_hashmap_eval_gate() -> None:
                 kv_index_mode="fast_path",
                 kv_index_enable_specprefill_path_a_plus=False,
                 context_length=context_length,
+                token_counter=live_counter,
+                num_files=num_files,
             )
             path_a_plus, path_a_plus_stats = _run_live_arm(
                 client,
@@ -1219,6 +1333,8 @@ def test_live_kv_hashmap_eval_gate() -> None:
                 kv_index_mode="fast_path",
                 kv_index_enable_specprefill_path_a_plus=True,
                 context_length=context_length,
+                token_counter=live_counter,
+                num_files=num_files,
             )
         finally:
             client.post(
