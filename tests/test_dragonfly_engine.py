@@ -977,6 +977,52 @@ def test_kv_index_disabled_passthrough_and_inline_expand(tmp_path: Path):
     )
     assert expanded[0]["content"] == "keep [expand:sha256:expand0000000001] raw"
     assert expanded[1]["content"] == "tail EXPANDED_VALUE"
+
+    # Flattened VLM tool-result messages deflate while preserving wrapper and tail turns.
+    old_body = "payload_word " * 160
+    tail_a = "tail_alpha " * 160
+    tail_b = "tail_beta " * 160
+    flat_messages = [
+        {"role": "system", "content": "sys"},
+        {
+            "role": "user",
+            "content": f"[Tool Result (call_1)]: {old_body}",
+            "_preserve_role_boundary": True,
+        },
+        {
+            "role": "user",
+            "content": f"[Tool Result (call_2)]: {tail_a}",
+            "_preserve_role_boundary": True,
+        },
+        {
+            "role": "user",
+            "content": f"[Tool Result (call_3)]: {tail_b}",
+            "_preserve_role_boundary": True,
+        },
+    ]
+    flat_first = canonicalize_stateless_messages(
+        flat_messages,
+        index=index,
+        active_tail_turns=2,
+        min_deflate_tokens=64,
+        enabled=True,
+        session_id="sess-flat",
+    )
+    assert flat_first.deflated_count == 1
+    assert flat_first.messages[1]["content"].startswith("[Tool Result (call_1)]: [kv:sha256:")
+    assert flat_first.messages[1]["_preserve_role_boundary"] is True
+    assert flat_first.messages[2]["content"] == f"[Tool Result (call_2)]: {tail_a}"
+    assert flat_first.messages[3]["content"] == f"[Tool Result (call_3)]: {tail_b}"
+    flat_repeat = canonicalize_stateless_messages(
+        flat_first.messages,
+        index=index,
+        active_tail_turns=2,
+        min_deflate_tokens=64,
+        enabled=True,
+        session_id="sess-flat",
+    )
+    assert flat_repeat.deflated_count == 0
+    assert flat_repeat.messages[1]["content"] == flat_first.messages[1]["content"]
     index.close()
 
 

@@ -32,7 +32,23 @@ KV_INDEX_MODES = frozenset({"fast_path", "research_rerope"})
 DEFAULT_MIN_DEFLATE_TOKENS = 128
 
 _EXISTING_KV_STUB_RE = re.compile(r"^\[kv:[^\s|\]]+(?:\s*\|[^\]]*)?\]$")
+_FLATTENED_TOOL_RESULT_RE = re.compile(
+    r"^(\[Tool Result \([^)\n]*\)\]:\s*)(.*)$", re.DOTALL
+)
 _EXPAND_MARKER_RE = re.compile(r"\[expand:([^\s\]]+)\]")
+
+
+def _extract_tool_payload(msg: dict) -> tuple[str, str] | None:
+    content = msg.get("content")
+    if not isinstance(content, str):
+        return None
+    if msg.get("role") == "tool":
+        return "", content
+    if msg.get("role") == "user" and msg.get("_preserve_role_boundary") is True:
+        match = _FLATTENED_TOOL_RESULT_RE.match(content)
+        if match is not None:
+            return match.group(1), match.group(2)
+    return None
 
 
 def _default_token_count(text: str) -> int:
@@ -273,16 +289,16 @@ def canonicalize_stateless_messages(
             stub_keys=(),
         )
 
-    tool_indices = [
-        idx
-        for idx, msg in enumerate(messages)
-        if msg.get("role") == "tool" and isinstance(msg.get("content"), str)
-    ]
+    tool_entries: list[tuple[int, str, str]] = []
+    for idx, msg in enumerate(messages):
+        payload = _extract_tool_payload(msg)
+        if payload is not None:
+            tool_entries.append((idx, payload[0], payload[1]))
     if active_tail_turns > 0:
-        older_indices = tool_indices[:-active_tail_turns]
+        older_entries = tool_entries[:-active_tail_turns]
     else:
-        older_indices = tool_indices
-    if not older_indices:
+        older_entries = tool_entries
+    if not older_entries:
         return CanonicalizeResult(
             messages=messages,
             deflated_count=0,
@@ -296,9 +312,8 @@ def canonicalize_stateless_messages(
     tokens_saved = 0
     stub_keys: list[str] = []
 
-    for idx in older_indices:
+    for idx, prefix, raw_content in older_entries:
         msg = messages[idx]
-        raw_content = msg["content"]
         if _EXISTING_KV_STUB_RE.fullmatch(raw_content.strip()):
             continue
         clean_text, was_redacted = redact_secrets(raw_content)
@@ -338,7 +353,7 @@ def canonicalize_stateless_messages(
         index.put(entry, raw_text=clean_text, path_a=True)
         if updated is None:
             updated = list(messages)
-        updated[idx] = {**msg, "content": stub}
+        updated[idx] = {**msg, "content": f"{prefix}{stub}"}
         deflated_count += 1
         tokens_saved += saved
         stub_keys.append(key)

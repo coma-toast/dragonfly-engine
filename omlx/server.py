@@ -211,7 +211,6 @@ from .api.tool_calling import (
     sanitize_tool_call_markup,
 )
 from .api.utils import (
-    _chat_template_supports_tool_role,
     _try_parse_json,
     clean_special_tokens,
     detect_and_strip_partial,
@@ -2349,7 +2348,6 @@ def _build_kv_lookup_followup(
     resolved_model: str | None,
     project_path: str,
     session_id: str,
-    parse_arguments_as_dict: bool = False,
 ) -> tuple[list[dict], dict]:
     runtime = get_kv_index_runtime()
     lookup_msgs = execute_kv_lookup_tool_calls(
@@ -2379,7 +2377,7 @@ def _build_kv_lookup_followup(
         if isinstance(fn, dict):
             fn_copy = dict(fn)
             raw_args = fn_copy.get("arguments", "{}")
-            if parse_arguments_as_dict and isinstance(raw_args, str):
+            if isinstance(raw_args, str):
                 fn_copy["arguments"] = _try_parse_json(raw_args)
             raw_call = {
                 "id": str(raw_call.get("id") or ""),
@@ -5890,9 +5888,6 @@ async def create_chat_completion(
                         resolved_model=resolved_model,
                         project_path=kv_project_path,
                         session_id=kv_session_id,
-                        parse_arguments_as_dict=_chat_template_supports_tool_role(
-                            engine.tokenizer
-                        ),
                     )
                     continue
                 break
@@ -9677,9 +9672,6 @@ async def create_response(
                         resolved_model=resolved_model,
                         project_path=kv_project_path,
                         session_id=kv_session_id,
-                        parse_arguments_as_dict=_chat_template_supports_tool_role(
-                            engine.tokenizer
-                        ),
                     )
                     continue
                 break
