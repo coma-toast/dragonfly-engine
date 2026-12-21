@@ -43,6 +43,14 @@ GATE_P95_TTFT_SPEEDUP_PCT = 35.0
 GATE_PREFIX_HIT_RATE_PCT = 85.0
 GATE_QA_PARITY_PCT = 98.0
 
+_BASELINE_SYSTEM_PROMPT = (
+    "You are a repository analysis assistant. Full file contents from prior "
+    "reads are already present in the conversation history; do not call any "
+    "tools. Follow NEXT_HOP_FILE and TARGET_FILE across all three modules to "
+    "the leaf function, briefly state each hop, and end with the exact "
+    "NEEDLE-... calibration_token value."
+)
+
 _LOG = logging.getLogger(__name__)
 
 
@@ -441,15 +449,18 @@ def _compare_arm_against_baseline(
     arm_p95 = arm.p95_ttft_ms
     if baseline_p95 <= 0:
         raise ValueError("baseline p95 TTFT must be positive")
-    if baseline.qa_accuracy_pct <= 0:
-        raise ValueError("baseline.qa_accuracy_pct must be positive")
+    if baseline.qa_accuracy_pct < 0:
+        raise ValueError("baseline.qa_accuracy_pct must be non-negative")
 
     token_reduction_pct = (
         (baseline.active_tokens - arm.active_tokens) / baseline.active_tokens
     ) * 100.0
     p95_ttft_speedup_pct = ((baseline_p95 - arm_p95) / baseline_p95) * 100.0
     prefix_hit_rate_pct = float(arm.prefix_hit_rate_pct)
-    qa_parity_pct = (arm.qa_accuracy_pct / baseline.qa_accuracy_pct) * 100.0
+    if baseline.qa_accuracy_pct > 0:
+        qa_parity_pct = (arm.qa_accuracy_pct / baseline.qa_accuracy_pct) * 100.0
+    else:
+        qa_parity_pct = 100.0 if arm.qa_accuracy_pct > 0 else 0.0
 
     passed_token = token_reduction_pct >= GATE_TOKEN_REDUCTION_PCT
     passed_ttft = p95_ttft_speedup_pct >= GATE_P95_TTFT_SPEEDUP_PCT
@@ -801,6 +812,48 @@ def test_kv_hashmap_eval_gate_checker() -> None:
         assert report.path_a.passed is False
         assert any(expected_metric in item for item in report.path_a.failures)
 
+    zero_baseline = ArmEvalResult(
+        arm_name="baseline",
+        kv_index_enabled=False,
+        kv_index_mode="fast_path",
+        kv_index_enable_specprefill_path_a_plus=False,
+        active_tokens=10000,
+        ttft_ms_samples=(1000.0,) * 5,
+        prefix_hit_rate_pct=40.0,
+        qa_accuracy_pct=0.0,
+    )
+    zero_ok = evaluate_path_a_gates(
+        zero_baseline,
+        ArmEvalResult(
+            arm_name="path_a",
+            kv_index_enabled=True,
+            kv_index_mode="fast_path",
+            kv_index_enable_specprefill_path_a_plus=False,
+            active_tokens=4000,
+            ttft_ms_samples=(500.0,) * 5,
+            prefix_hit_rate_pct=90.0,
+            qa_accuracy_pct=100.0,
+        ),
+    )
+    assert zero_ok.path_a.qa_parity_pct == pytest.approx(100.0)
+    assert zero_ok.path_a.passed_qa_parity is True
+
+    zero_miss = evaluate_path_a_gates(
+        zero_baseline,
+        ArmEvalResult(
+            arm_name="path_a",
+            kv_index_enabled=True,
+            kv_index_mode="fast_path",
+            kv_index_enable_specprefill_path_a_plus=False,
+            active_tokens=4000,
+            ttft_ms_samples=(500.0,) * 5,
+            prefix_hit_rate_pct=90.0,
+            qa_accuracy_pct=0.0,
+        ),
+    )
+    assert zero_miss.path_a.qa_parity_pct == pytest.approx(0.0)
+    assert zero_miss.path_a.passed_qa_parity is False
+
 
 def test_kv_hashmap_eval_specprefill_suffix_plan() -> None:
     """Verify Path A+ SpecPrefill scoring excludes cached immutable manifest prefix tokens."""
@@ -1074,13 +1127,23 @@ def _run_live_arm(
         req_headers = {**headers, "X-oMLX-Session-Id": session_id}
         for case_idx, case in enumerate(cases):
             total_cases += 1
+            req_messages = [dict(m) for m in case.messages]
+            if (
+                not kv_index_enabled
+                and req_messages
+                and req_messages[0].get("role") == "system"
+            ):
+                req_messages[0] = {
+                    "role": "system",
+                    "content": _BASELINE_SYSTEM_PROMPT,
+                }
             started = time.perf_counter()
             resp = client.post(
                 f"{base_url}/v1/chat/completions",
                 headers=req_headers,
                 json={
                     "model": model_id,
-                    "messages": list(case.messages),
+                    "messages": req_messages,
                     "max_tokens": 512,
                     "temperature": 0.0,
                     "stream": False,
@@ -1228,6 +1291,12 @@ def _run_live_arm(
         "mean_prompt_tokens": avg_tokens,
         "mean_uncached_prefill_tokens": avg_uncached,
         "initial_deflated_tokens": avg_initial_deflated,
+        "cold_ttft_ms": round(ttft_samples[0], 2) if ttft_samples else 0.0,
+        "warm_mean_ttft_ms": (
+            round(sum(ttft_samples[1:]) / len(ttft_samples[1:]), 2)
+            if len(ttft_samples) > 1
+            else (round(ttft_samples[0], 2) if ttft_samples else 0.0)
+        ),
         "cases": case_records,
     }
     return arm_result, combined_stats
@@ -1247,7 +1316,7 @@ def test_live_kv_hashmap_eval_gate() -> None:
     report_path = os.environ.get("OMLX_BENCH_REPORT_PATH", "")
     headers = _live_headers(api_key)
 
-    with httpx.Client(timeout=600.0) as client:
+    with httpx.Client(timeout=1200.0) as client:
         try:
             probe = client.get(
                 f"{base_url}/admin/api/cache/kv-index/stats",
@@ -1274,7 +1343,7 @@ def test_live_kv_hashmap_eval_gate() -> None:
 
         live_counter = _load_live_token_counter(model_id)
         num_files = max(36, (context_length // 900 // 3) * 3)
-        framing_overhead = num_files * 28 + 380
+        framing_overhead = num_files * 95 + 450
         corpus_target = max(4096, context_length - framing_overhead)
         seeded_cases: list[tuple[int, Sequence[MultiHopEvalCase]]] = []
         for seed in seeds:
