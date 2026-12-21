@@ -719,6 +719,10 @@ class ModelSettings:
     # (8192 tokens at 40 ms each); longer inputs get the token-limit error.
     embedding_audio_max_seconds: Optional[float] = None
 
+    # Optional per-model overrides for Tier 1b compaction drafting.
+    compaction_draft_enabled: Optional[bool] = None
+    compaction_draft_tier2_enabled: Optional[bool] = None
+
     # Metadata
     display_name: Optional[str] = None
     description: Optional[str] = None

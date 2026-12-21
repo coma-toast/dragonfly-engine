@@ -251,6 +251,10 @@ class RepoNgramTable:
         self.total_mtp_head_cycles = 0
         self.total_mtp_head_drafted = 0
         self.total_mtp_head_accepted = 0
+        self.total_session_suffix_cycles = 0
+        self.total_session_suffix_drafted = 0
+        self.total_session_suffix_accepted = 0
+        self.total_session_suffix_full_accepts = 0
         self._by_order: Dict[int, Dict[str, int]] = {}
         self._recent_requests: deque[Dict[str, Any]] = deque(maxlen=200)
         self._seen_text_hashes: OrderedDict[str, None] = OrderedDict()
@@ -877,6 +881,10 @@ class RepoNgramTable:
                     "total_mtp_head_cycles": self.total_mtp_head_cycles,
                     "total_mtp_head_drafted": self.total_mtp_head_drafted,
                     "total_mtp_head_accepted": self.total_mtp_head_accepted,
+                    "total_session_suffix_cycles": self.total_session_suffix_cycles,
+                    "total_session_suffix_drafted": self.total_session_suffix_drafted,
+                    "total_session_suffix_accepted": self.total_session_suffix_accepted,
+                    "total_session_suffix_full_accepts": self.total_session_suffix_full_accepts,
                     "total_generation_duration_s": round(self.total_generation_duration_s, 6),
                     "total_ttft_s": round(self.total_ttft_s, 6),
                     "ttft_samples": self.ttft_samples,
@@ -1011,6 +1019,10 @@ class RepoNgramTable:
                     "total_mtp_head_cycles",
                     "total_mtp_head_drafted",
                     "total_mtp_head_accepted",
+                    "total_session_suffix_cycles",
+                    "total_session_suffix_drafted",
+                    "total_session_suffix_accepted",
+                    "total_session_suffix_full_accepts",
                     "ttft_samples",
                     "ingest_samples",
                     "total_prompt_chunks",
@@ -1095,6 +1107,18 @@ class RepoNgramTable:
             )
             self.total_mtp_head_accepted += max(
                 0, int(entry.get("mtp_head_accepted", 0) or 0)
+            )
+            self.total_session_suffix_cycles += max(
+                0, int(entry.get("session_suffix_cycles", 0) or 0)
+            )
+            self.total_session_suffix_drafted += max(
+                0, int(entry.get("session_suffix_drafted", 0) or 0)
+            )
+            self.total_session_suffix_accepted += max(
+                0, int(entry.get("session_suffix_accepted", 0) or 0)
+            )
+            self.total_session_suffix_full_accepts += max(
+                0, int(entry.get("session_suffix_full_accepts", 0) or 0)
             )
             gen_dur = max(0.0, float(entry.get("generation_duration", 0.0) or 0.0))
             if gen_dur > 0.0:
@@ -1338,6 +1362,10 @@ class RepoNgramTable:
                 mtp_cycles=self.total_mtp_head_cycles,
                 mtp_drafted=self.total_mtp_head_drafted,
                 mtp_accepted=self.total_mtp_head_accepted,
+                session_cycles=self.total_session_suffix_cycles,
+                session_drafted=self.total_session_suffix_drafted,
+                session_accepted=self.total_session_suffix_accepted,
+                session_full_accepts=self.total_session_suffix_full_accepts,
             )
 
             report: Dict[str, Any] = {
@@ -1403,6 +1431,10 @@ class RepoNgramTable:
             self.total_mtp_head_cycles = 0
             self.total_mtp_head_drafted = 0
             self.total_mtp_head_accepted = 0
+            self.total_session_suffix_cycles = 0
+            self.total_session_suffix_drafted = 0
+            self.total_session_suffix_accepted = 0
+            self.total_session_suffix_full_accepts = 0
             self.total_generation_duration_s = 0.0
             self.total_ttft_s = 0.0
             self.ttft_samples = 0
@@ -1476,14 +1508,21 @@ def _build_comparison_block(
     mtp_cycles: int,
     mtp_drafted: int,
     mtp_accepted: int,
+    session_cycles: int = 0,
+    session_drafted: int = 0,
+    session_accepted: int = 0,
+    session_full_accepts: int = 0,
 ) -> Dict[str, Any]:
     """Compute per-drafter rates and an honest speedup/overhead verdict vs MTP."""
     repo_avg = (repo_accepted / repo_cycles) if repo_cycles > 0 else 0.0
     context_avg = (context_accepted / context_cycles) if context_cycles > 0 else 0.0
     mtp_avg = (mtp_accepted / mtp_cycles) if mtp_cycles > 0 else 0.0
+    session_avg = (session_accepted / session_cycles) if session_cycles > 0 else 0.0
     comparable = repo_cycles > 0 and mtp_cycles > 0
     delta = round(repo_avg - mtp_avg, 3) if comparable else 0.0
     net_tokens = round(repo_accepted - repo_cycles * mtp_avg, 1) if comparable else 0.0
+    session_comparable = session_cycles > 0 and mtp_cycles > 0
+    delta_session = round(session_avg - mtp_avg, 3) if session_comparable else 0.0
     if repo_cycles >= 10 and mtp_cycles >= 10:
         if delta >= 0.15:
             verdict = "helping"
@@ -1509,7 +1548,16 @@ def _build_comparison_block(
         "mtp_head_accepted": mtp_accepted,
         "mtp_head_accept_rate": round(mtp_accepted / mtp_drafted, 4) if mtp_drafted > 0 else 0.0,
         "mtp_head_avg_per_cycle": round(mtp_avg, 2),
+        "session_suffix_cycles": session_cycles,
+        "session_suffix_drafted": session_drafted,
+        "session_suffix_accepted": session_accepted,
+        "session_suffix_full_accepts": session_full_accepts,
+        "session_suffix_accept_rate": (
+            round(session_accepted / session_drafted, 4) if session_drafted > 0 else 0.0
+        ),
+        "session_suffix_avg_per_cycle": round(session_avg, 2),
         "delta_tok_per_cycle_vs_mtp": delta,
+        "delta_session_tok_per_cycle_vs_mtp": delta_session,
         "net_tokens_vs_mtp": net_tokens,
         "verdict": verdict,
     }
@@ -1558,6 +1606,10 @@ def _aggregate_repo_reports(reports: List[Dict[str, Any]]) -> Dict[str, Any]:
         "mtp_head_cycles": 0,
         "mtp_head_drafted": 0,
         "mtp_head_accepted": 0,
+        "session_suffix_cycles": 0,
+        "session_suffix_drafted": 0,
+        "session_suffix_accepted": 0,
+        "session_suffix_full_accepts": 0,
     }
     perf_acc = {
         "total_generation_duration_s": 0.0,
@@ -1733,6 +1785,10 @@ def _aggregate_repo_reports(reports: List[Dict[str, Any]]) -> Dict[str, Any]:
         mtp_cycles=comp["mtp_head_cycles"],
         mtp_drafted=comp["mtp_head_drafted"],
         mtp_accepted=comp["mtp_head_accepted"],
+        session_cycles=comp["session_suffix_cycles"],
+        session_drafted=comp["session_suffix_drafted"],
+        session_accepted=comp["session_suffix_accepted"],
+        session_full_accepts=comp["session_suffix_full_accepts"],
     )
     totals["by_order"] = dict(sorted(merged_by_order.items()))
     merged_recent.sort(key=lambda r: float(r.get("timestamp", 0.0) or 0.0))
@@ -1923,6 +1979,10 @@ class UidRequestStats:
     repo_ngram_drafted: int = 0
     repo_ngram_accepted: int = 0
     repo_ngram_full_accepts: int = 0
+    session_suffix_cycles: int = 0
+    session_suffix_drafted: int = 0
+    session_suffix_accepted: int = 0
+    session_suffix_full_accepts: int = 0
     context_copy_cycles: int = 0
     context_copy_drafted: int = 0
     context_copy_accepted: int = 0
@@ -1948,6 +2008,7 @@ class UidRequestStats:
 _MANAGER = RepoNgramManager()
 _UID_LOCK = threading.RLock()
 _UID_TABLES: Dict[Tuple[int, Any], RepoNgramTable] = {}
+_UID_SESSION_OVERLAYS: Dict[Tuple[int, Any], Any] = {}
 _UID_REQ_STATS: Dict[Tuple[int, Any], UidRequestStats] = {}
 
 
@@ -1980,6 +2041,26 @@ def get_uid_table(model: Any, uid: Any) -> Optional[RepoNgramTable]:
         return None
     with _UID_LOCK:
         return _UID_TABLES.get((_canonical_model_id(model), uid))
+
+
+def bind_uid_session_overlay(model: Any, uid: Any, overlay: Any) -> None:
+    if model is None or uid is None or overlay is None:
+        return
+    key = (_canonical_model_id(model), uid)
+    with _UID_LOCK:
+        _UID_SESSION_OVERLAYS[key] = overlay
+        if key not in _UID_REQ_STATS:
+            _UID_REQ_STATS[key] = UidRequestStats(
+                repo_id=getattr(overlay, "repo_id", "") or "",
+                vocab_key=getattr(overlay, "vocab_key", "") or "",
+            )
+
+
+def get_uid_session_overlay(model: Any, uid: Any) -> Optional[Any]:
+    if model is None or uid is None:
+        return None
+    with _UID_LOCK:
+        return _UID_SESSION_OVERLAYS.get((_canonical_model_id(model), uid))
 
 
 def record_uid_cycle(
@@ -2023,6 +2104,12 @@ def record_uid_cycle(
                     ob["hits"] += 1
                 ob["drafted"] += drafted_i
                 ob["accepted"] += accepted_i
+        elif source == "session_suffix":
+            stats.session_suffix_cycles += 1
+            stats.session_suffix_drafted += drafted_i
+            stats.session_suffix_accepted += accepted_i
+            if full_accept or (drafted_i > 0 and accepted_i >= drafted_i):
+                stats.session_suffix_full_accepts += 1
         elif source == "context":
             stats.context_copy_cycles += 1
             stats.context_copy_drafted += drafted_i
@@ -2143,6 +2230,25 @@ def finalize_uid_request_stats(
             if comparable
             else 0.0
         )
+        session_accept_rate = (
+            stats.session_suffix_accepted / stats.session_suffix_drafted
+            if stats.session_suffix_drafted > 0
+            else 0.0
+        )
+        session_token_share = (
+            min(1.0, stats.session_suffix_accepted / comp_i) if comp_i > 0 else 0.0
+        )
+        session_avg = (
+            stats.session_suffix_accepted / stats.session_suffix_cycles
+            if stats.session_suffix_cycles > 0
+            else 0.0
+        )
+        session_comparable = (
+            stats.session_suffix_cycles > 0 and stats.mtp_head_cycles > 0
+        )
+        delta_session_vs_mtp = (
+            round(session_avg - mtp_avg, 3) if session_comparable else 0.0
+        )
         summary: Dict[str, Any] = {
             "repo_id": stats.repo_id,
             "vocab_key": stats.vocab_key,
@@ -2171,6 +2277,13 @@ def finalize_uid_request_stats(
             "repo_ngram_accept_rate": round(accept_rate, 4),
             "repo_ngram_token_share": round(token_share, 4),
             "repo_ngram_avg_per_cycle": round(repo_avg, 2),
+            "session_suffix_cycles": stats.session_suffix_cycles,
+            "session_suffix_drafted": stats.session_suffix_drafted,
+            "session_suffix_accepted": stats.session_suffix_accepted,
+            "session_suffix_full_accepts": stats.session_suffix_full_accepts,
+            "session_suffix_accept_rate": round(session_accept_rate, 4),
+            "session_suffix_token_share": round(session_token_share, 4),
+            "delta_session_tok_per_cycle_vs_mtp": delta_session_vs_mtp,
             "context_copy_cycles": stats.context_copy_cycles,
             "context_copy_drafted": stats.context_copy_drafted,
             "context_copy_accepted": stats.context_copy_accepted,
@@ -2198,6 +2311,7 @@ def release_uid(model: Any, uid: Any) -> Optional[RepoNgramTable]:
     key = (_canonical_model_id(model), uid)
     with _UID_LOCK:
         _UID_REQ_STATS.pop(key, None)
+        _UID_SESSION_OVERLAYS.pop(key, None)
         return _UID_TABLES.pop(key, None)
 
 
@@ -2208,6 +2322,8 @@ def release_model(model: Any) -> None:
     with _UID_LOCK:
         for key in [k for k in _UID_TABLES if k[0] == model_key]:
             _UID_TABLES.pop(key, None)
+        for key in [k for k in _UID_SESSION_OVERLAYS if k[0] == model_key]:
+            _UID_SESSION_OVERLAYS.pop(key, None)
         for key in [k for k in _UID_REQ_STATS if k[0] == model_key]:
             _UID_REQ_STATS.pop(key, None)
 

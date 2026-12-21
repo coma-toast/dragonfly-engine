@@ -36,6 +36,7 @@
                             ('settings-model', t('settings.model.section_label')),
                             ('settings-resource', t('settings.resource.section_label')),
                             ('settings-cache', t('settings.cache.section_label')),
+                            ('settings-compaction-draft', t('settings.compaction_draft.section_label')),
                             ('settings-generation', t('settings.generation.section_label')),
                             ('settings-mcp', t('settings.mcp.section_label')),
                             ('settings-usage', t('settings.usage.section_label')),
@@ -896,6 +897,93 @@
                                     </div>
                                     <input type="text" x-model="globalSettings.cache.ssd_cache_dir"
                                            class="w-full sm:w-64 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs">
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Compaction Draft Section -->
+                        <div id="settings-compaction-draft" class="settings-section bg-white rounded-2xl border border-neutral-200 overflow-hidden">
+                            <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
+                                <div class="flex items-center gap-3">
+                                    <i data-lucide="sparkles" class="w-4 h-4 text-neutral-500"></i>
+                                    <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.compaction_draft.section_label') }}</span>
+                                    <button type="button" @click="settingsCopyAnchor('settings-compaction-draft')"
+                                            class="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-colors"
+                                            :title="settingsCopiedAnchor === 'settings-compaction-draft' ? window.t('cluster.common.copied') : window.t('settings.sections.copy_link')"
+                                            :aria-label="window.t('settings.sections.copy_link')">
+                                        <i x-show="settingsCopiedAnchor !== 'settings-compaction-draft'" data-lucide="link" class="w-3.5 h-3.5"></i>
+                                        <i x-show="settingsCopiedAnchor === 'settings-compaction-draft'" x-cloak data-lucide="check" class="w-3.5 h-3.5"></i>
+                                    </button>
+                                </div>
+                                <div class="flex items-center gap-2">
+                                    <span class="badge bg-amber-50 text-amber-700 border-amber-200">
+                                        {{ t('settings.compaction_draft.experimental_badge') }}
+                                    </span>
+                                    <span class="badge bg-green-50 text-green-700 border-green-200">
+                                        {{ t('settings.resource.live_badge') }}
+                                    </span>
+                                </div>
+                            </div>
+                            <div class="divide-y divide-neutral-100">
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label class="text-sm text-neutral-700">{{ t('settings.compaction_draft.enabled') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.compaction_draft.enabled_hint') }}</p>
+                                    </div>
+                                    <button type="button"
+                                            @click="globalSettings.compaction_draft.compaction_draft_enabled = !globalSettings.compaction_draft.compaction_draft_enabled"
+                                            :class="globalSettings.compaction_draft.compaction_draft_enabled ? 'bg-black' : 'bg-neutral-200'"
+                                            role="switch"
+                                            :aria-checked="globalSettings.compaction_draft.compaction_draft_enabled ? 'true' : 'false'"
+                                            class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
+                                        <span :class="globalSettings.compaction_draft.compaction_draft_enabled ? 'translate-x-5' : 'translate-x-0'"
+                                              class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
+                                    </button>
+                                </div>
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label class="text-sm text-neutral-700">{{ t('settings.compaction_draft.tier2_enabled') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.compaction_draft.tier2_enabled_hint') }}</p>
+                                    </div>
+                                    <button type="button"
+                                            @click="if (globalSettings.compaction_draft.compaction_draft_enabled) globalSettings.compaction_draft.compaction_draft_tier2_enabled = !globalSettings.compaction_draft.compaction_draft_tier2_enabled"
+                                            :disabled="!globalSettings.compaction_draft.compaction_draft_enabled"
+                                            :class="[
+                                                globalSettings.compaction_draft.compaction_draft_tier2_enabled && globalSettings.compaction_draft.compaction_draft_enabled ? 'bg-black' : 'bg-neutral-200',
+                                                !globalSettings.compaction_draft.compaction_draft_enabled ? 'opacity-40 cursor-not-allowed' : ''
+                                            ]"
+                                            role="switch"
+                                            :aria-checked="globalSettings.compaction_draft.compaction_draft_tier2_enabled ? 'true' : 'false'"
+                                            class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
+                                        <span :class="globalSettings.compaction_draft.compaction_draft_tier2_enabled ? 'translate-x-5' : 'translate-x-0'"
+                                              class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
+                                    </button>
+                                </div>
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label class="text-sm text-neutral-700">{{ t('settings.compaction_draft.scope') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.compaction_draft.scope_hint') }}</p>
+                                    </div>
+                                    <select x-model="globalSettings.compaction_draft.compaction_draft_scope"
+                                            :disabled="!globalSettings.compaction_draft.compaction_draft_enabled"
+                                            class="w-full sm:w-48 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white disabled:opacity-50 disabled:cursor-not-allowed">
+                                        <option value="session">{{ t('settings.compaction_draft.scope_session') }}</option>
+                                        <option value="repo">{{ t('settings.compaction_draft.scope_repo') }}</option>
+                                    </select>
+                                </div>
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label class="text-sm text-neutral-700">{{ t('settings.compaction_draft.session_ttl_s') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.compaction_draft.session_ttl_s_hint') }}</p>
+                                    </div>
+                                    <input type="number"
+                                           x-model.number="globalSettings.compaction_draft.compaction_draft_session_ttl_s"
+                                           :disabled="!globalSettings.compaction_draft.compaction_draft_enabled"
+                                           min="1" step="1"
+                                           class="w-full sm:w-48 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all disabled:opacity-50 disabled:cursor-not-allowed">
+                                </div>
+                                <div class="px-4 sm:px-6 py-3 bg-neutral-50">
+                                    <p class="text-xs text-neutral-500">{{ t('settings.compaction_draft.ssd_wear_note') }}</p>
                                 </div>
                             </div>
                         </div>

@@ -2199,6 +2199,11 @@ def _repo_ngram_kwargs(request, http_request=None) -> dict[str, Any]:
         repo_id = repo_id.strip()
         if repo_id:
             kwargs["ngram_repo_id"] = repo_id[:256]
+    session_id = getattr(request, "ngram_session_id", None)
+    if isinstance(session_id, str):
+        session_id = session_id.strip()
+        if session_id:
+            kwargs["ngram_session_id"] = session_id[:128]
     for field_name in (
         "ngram_min_n",
         "ngram_max_n",

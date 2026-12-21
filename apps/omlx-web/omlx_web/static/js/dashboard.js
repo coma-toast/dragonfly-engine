@@ -245,6 +245,15 @@
                 },
                 ui: { language: 'en', dashboard_layout: null },
                 idle_timeout: { idle_timeout_seconds: null },
+                compaction_draft: {
+                    compaction_draft_enabled: false,
+                    compaction_draft_tier2_enabled: false,
+                    compaction_draft_scope: 'session',
+                    compaction_draft_session_ttl_s: 900,
+                    compaction_draft_max_disk_mb: 512,
+                    compaction_draft_idle_delay_s: 30,
+                    compaction_draft_min_gate_delta: 0.15,
+                },
                 system: { total_memory_bytes: 0, total_memory: '', auto_model_memory: '', ssd_total_bytes: 0, ssd_total: '' },
             },
 
@@ -268,6 +277,35 @@
                 dashboard_url: 'http://127.0.0.1:7830',
             },
             _dragonflyStatusTimer: null,
+            // Compaction-aware Tier 1b session suffix drafting live status
+            compactionDraftStats: {
+                enabled: false,
+                tier2_enabled: false,
+                scope: 'session',
+                active_overlays: 0,
+                overlays: [],
+                totals: {
+                    session_count: 0,
+                    total_tokens: 0,
+                    total_memory_bytes: 0,
+                    cycles: 0,
+                    drafted_tokens: 0,
+                    accepted_tokens: 0,
+                    full_accepts: 0,
+                    lookups: 0,
+                    lookup_matches: 0,
+                    delta_tok_per_cycle_vs_mtp: 0,
+                },
+                tier2: {
+                    jobs_queued: 0,
+                    jobs_completed: 0,
+                    jobs_preempted: 0,
+                    promotions: 0,
+                    rollbacks: 0,
+                    spool_bytes: 0,
+                },
+            },
+            _compactionDraftTimer: null,
             // Engines selectable for the DDGS Custom provider (ddgs 9.14.1 text registry)
             ddgsBackendList: ['brave', 'duckduckgo', 'grokipedia', 'mojeek', 'wikipedia', 'yahoo', 'yandex'],
 
@@ -868,6 +906,12 @@
                 this.fetchClaudeDesktopStatus();
                 this.fetchDragonflyStatus();
                 this._dragonflyStatusTimer = setInterval(() => this.fetchDragonflyStatus(), 15000);
+                this.fetchCompactionDraftStats();
+                this._compactionDraftTimer = setInterval(() => {
+                    if (!document.hidden && this.mainTab === 'status') {
+                        this.fetchCompactionDraftStats();
+                    }
+                }, 3000);
 
                 this.startUpdateCheckTimer();
                 this.pollPrefillLending();
@@ -953,6 +997,7 @@
             async handleMainTabChange(value) {
                 if (value === 'status') {
                     await this.loadStats();
+                    this.fetchCompactionDraftStats();
                     this.startStatsRefresh();
                     this.$nextTick(() => this.ensureDashboardGrid());
                 } else {
@@ -1312,7 +1357,7 @@
                     const s = this.globalSettings;
                     for (const section of ['server', 'model', 'memory', 'scheduler', 'cache',
                         'sampling', 'mcp', 'usage', 'huggingface', 'network', 'auth', 'idle_timeout',
-                        'logging']) {
+                        'logging', 'compaction_draft']) {
                         for (const key of Object.keys(s[section])) {
                             if (['base_path', 'model_dirs', 'model_dir', 'effective_model_dirs',
                                 'ssd_cache_dir', 'config_path', 'hf_cache_path', 'ca_bundle',
@@ -1380,6 +1425,7 @@
                             integrations: { ...this.globalSettings.integrations, ...data.integrations },
                             external_engines: { ...this.globalSettings.external_engines, ...data.external_engines },
                             idle_timeout: { ...this.globalSettings.idle_timeout, ...data.idle_timeout },
+                            compaction_draft: { ...this.globalSettings.compaction_draft, ...data.compaction_draft },
                             system: { ...this.globalSettings.system, ...data.system },
                         };
                         this.globalSettings.ui = { language: 'en', dashboard_layout: null, ...(data.ui || {}) };
@@ -1586,6 +1632,13 @@
                             skip_api_key_verification: this.globalSettings.auth.skip_api_key_verification,
                             allow_unauthenticated_inference: this.globalSettings.auth.allow_unauthenticated_inference,
                             idle_timeout_seconds: this.globalSettings.idle_timeout?.idle_timeout_seconds ?? null,
+                            compaction_draft_enabled: !!this.globalSettings.compaction_draft.compaction_draft_enabled,
+                            compaction_draft_tier2_enabled: !!this.globalSettings.compaction_draft.compaction_draft_tier2_enabled,
+                            compaction_draft_scope: this.globalSettings.compaction_draft.compaction_draft_scope || 'session',
+                            compaction_draft_session_ttl_s: Number(this.globalSettings.compaction_draft.compaction_draft_session_ttl_s) || 900,
+                            compaction_draft_max_disk_mb: Number(this.globalSettings.compaction_draft.compaction_draft_max_disk_mb) || 512,
+                            compaction_draft_idle_delay_s: Number(this.globalSettings.compaction_draft.compaction_draft_idle_delay_s ?? 30),
+                            compaction_draft_min_gate_delta: Number(this.globalSettings.compaction_draft.compaction_draft_min_gate_delta ?? 0.15),
                         }),
                     });
 
@@ -1596,6 +1649,7 @@
                         // Refresh stats and model list (cache changes unload models)
                         await this.loadStats();
                         await this.loadModels();
+                        this.fetchCompactionDraftStats();
                         setTimeout(() => { this.saveSuccess = false; }, 5000);
                         if (this.globalDefaultsPending) {
                             this.globalDefaultsPending = false;
@@ -4450,6 +4504,12 @@
                     this.fetchClaudeDesktopStatus();
                 this.fetchDragonflyStatus();
                 this._dragonflyStatusTimer = setInterval(() => this.fetchDragonflyStatus(), 15000);
+                this.fetchCompactionDraftStats();
+                this._compactionDraftTimer = setInterval(() => {
+                    if (!document.hidden && this.mainTab === 'status') {
+                        this.fetchCompactionDraftStats();
+                    }
+                }, 3000);
                 } catch (err) {
                     console.error('Failed to save Claude Code settings:', err);
                 }
@@ -4753,6 +4813,28 @@
                 } catch (err) {
                     console.error('Failed to fetch Claude Desktop status:', err);
                 }
+            },
+
+            async fetchCompactionDraftStats() {
+                try {
+                    const response = await fetch('/admin/api/draft/compaction/stats');
+                    if (!response.ok) return;
+                    const data = await response.json();
+                    this.compactionDraftStats = {
+                        ...this.compactionDraftStats,
+                        ...data,
+                        totals: { ...this.compactionDraftStats.totals, ...(data.totals || {}) },
+                        tier2: { ...this.compactionDraftStats.tier2, ...(data.tier2 || {}) },
+                    };
+                } catch (err) {
+                    // Keep last snapshot if endpoint is unavailable
+                }
+            },
+
+            formatCompactionDelta(value) {
+                const n = Number(value || 0);
+                const sign = n > 0 ? '+' : '';
+                return `${sign}${n.toFixed(2)} tok/cyc`;
             },
 
             async fetchDragonflyStatus() {

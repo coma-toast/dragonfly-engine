@@ -1160,6 +1160,56 @@ class IntegrationSettings:
         )
 
 
+@dataclass
+class CompactionDraftSettings:
+    """Compaction-aware Tier 1b session suffix drafting settings."""
+
+    compaction_draft_enabled: bool = False
+    compaction_draft_tier2_enabled: bool = False
+    compaction_draft_scope: str = "session"
+    compaction_draft_session_ttl_s: float = 900.0
+    compaction_draft_max_disk_mb: int = 512
+    compaction_draft_idle_delay_s: float = 30.0
+    compaction_draft_min_gate_delta: float = 0.15
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to dictionary."""
+        return {
+            "compaction_draft_enabled": self.compaction_draft_enabled,
+            "compaction_draft_tier2_enabled": self.compaction_draft_tier2_enabled,
+            "compaction_draft_scope": self.compaction_draft_scope,
+            "compaction_draft_session_ttl_s": self.compaction_draft_session_ttl_s,
+            "compaction_draft_max_disk_mb": self.compaction_draft_max_disk_mb,
+            "compaction_draft_idle_delay_s": self.compaction_draft_idle_delay_s,
+            "compaction_draft_min_gate_delta": self.compaction_draft_min_gate_delta,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CompactionDraftSettings:
+        """Create from dictionary."""
+        return cls(
+            compaction_draft_enabled=bool(
+                data.get("compaction_draft_enabled", False)
+            ),
+            compaction_draft_tier2_enabled=bool(
+                data.get("compaction_draft_tier2_enabled", False)
+            ),
+            compaction_draft_scope=str(data.get("compaction_draft_scope", "session")),
+            compaction_draft_session_ttl_s=float(
+                data.get("compaction_draft_session_ttl_s", 900.0)
+            ),
+            compaction_draft_max_disk_mb=int(
+                data.get("compaction_draft_max_disk_mb", 512)
+            ),
+            compaction_draft_idle_delay_s=float(
+                data.get("compaction_draft_idle_delay_s", 30.0)
+            ),
+            compaction_draft_min_gate_delta=float(
+                data.get("compaction_draft_min_gate_delta", 0.15)
+            ),
+        )
+
+
 _CREDENTIAL_SECTIONS = frozenset({"auth", "network", "huggingface", "modelscope"})
 
 
@@ -1214,6 +1264,9 @@ class GlobalSettings:
     usage: UsageSettings = field(default_factory=UsageSettings)
     idle_timeout: ModelIdleTimeoutSettings = field(
         default_factory=ModelIdleTimeoutSettings
+    )
+    compaction_draft: CompactionDraftSettings = field(
+        default_factory=CompactionDraftSettings
     )
 
     @classmethod
@@ -1315,6 +1368,10 @@ class GlobalSettings:
             if "idle_timeout" in data:
                 self.idle_timeout = ModelIdleTimeoutSettings.from_dict(
                     data["idle_timeout"]
+                )
+            if "compaction_draft" in data:
+                self.compaction_draft = CompactionDraftSettings.from_dict(
+                    data["compaction_draft"]
                 )
 
         except json.JSONDecodeError as e:
@@ -1703,6 +1760,7 @@ class GlobalSettings:
             "ui": self.ui.to_dict(),
             "usage": self.usage.to_dict(),
             "idle_timeout": self.idle_timeout.to_dict(),
+            "compaction_draft": self.compaction_draft.to_dict(),
         }
 
         self._save_data(data)
@@ -2125,6 +2183,20 @@ class GlobalSettings:
                     "(must start with http:// or https://)"
                 )
 
+        if self.compaction_draft.compaction_draft_scope not in {"session", "repo"}:
+            errors.append(
+                f"Invalid compaction_draft_scope: '{self.compaction_draft.compaction_draft_scope}' "
+                "(must be 'session' or 'repo')"
+            )
+        if self.compaction_draft.compaction_draft_session_ttl_s <= 0:
+            errors.append("compaction_draft_session_ttl_s must be > 0")
+        if self.compaction_draft.compaction_draft_max_disk_mb <= 0:
+            errors.append("compaction_draft_max_disk_mb must be > 0")
+        if self.compaction_draft.compaction_draft_idle_delay_s < 0:
+            errors.append("compaction_draft_idle_delay_s must be >= 0")
+        if self.compaction_draft.compaction_draft_min_gate_delta < 0:
+            errors.append("compaction_draft_min_gate_delta must be >= 0")
+
         return errors
 
     def to_scheduler_config(self) -> SchedulerConfig:
@@ -2167,6 +2239,10 @@ class GlobalSettings:
                 self.cache.gdn_ssd_pending_max_size
             ),
             gdn_sidecar_state_dtype=self.cache.gdn_sidecar_state_dtype,
+            compaction_draft_enabled=self.compaction_draft.compaction_draft_enabled,
+            compaction_draft_scope=self.compaction_draft.compaction_draft_scope,
+            compaction_draft_session_ttl_s=self.compaction_draft.compaction_draft_session_ttl_s,
+            compaction_draft_max_disk_mb=self.compaction_draft.compaction_draft_max_disk_mb,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -2192,6 +2268,7 @@ class GlobalSettings:
             "ui": self.ui.to_dict(),
             "usage": self.usage.to_dict(),
             "idle_timeout": self.idle_timeout.to_dict(),
+            "compaction_draft": self.compaction_draft.to_dict(),
         }
 
 

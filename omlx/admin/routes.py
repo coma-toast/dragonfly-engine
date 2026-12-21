@@ -111,6 +111,8 @@ from ..patches.deepseek_v4.chat_template_v4 import REASONING_EFFORT_PROMPTS
 from ..patches.deepseek_v41.encoding import REASONING_EFFORT_MAPPINGS
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.k2_horizon import REASONING_EFFORTS
+from ..patches.mlx_lm_mtp import repo_ngram as _repo_ngram_mod
+from ..patches.mlx_lm_mtp import session_suffix as _session_suffix_mod
 from ..patches.moe_offload_compat import moe_offload_compatibility
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.routes import helper_status as prefill_helper_status
@@ -568,6 +570,8 @@ class ModelSettingsRequest(BaseModel):
     trust_remote_code: bool | None = None
     embedding_audio_enabled: bool | None = None
     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
+    compaction_draft_enabled: bool | None = None
+    compaction_draft_tier2_enabled: bool | None = None
 
     @field_validator("turboquant_kv_bits")
     @classmethod
@@ -973,6 +977,15 @@ class GlobalSettingsRequest(BaseModel):
 
     # Idle timeout settings. null/0/"" disables the global fallback.
     idle_timeout_seconds: int | None = Field(default=None, ge=60)
+
+    # Compaction-aware Tier 1b session suffix drafting
+    compaction_draft_enabled: bool | None = None
+    compaction_draft_tier2_enabled: bool | None = None
+    compaction_draft_scope: str | None = None
+    compaction_draft_session_ttl_s: float | None = Field(default=None, gt=0)
+    compaction_draft_max_disk_mb: int | None = Field(default=None, ge=1)
+    compaction_draft_idle_delay_s: float | None = Field(default=None, ge=0)
+    compaction_draft_min_gate_delta: float | None = Field(default=None, ge=0)
 
     # Auth settings
     api_key: str | None = None
@@ -3802,6 +3815,20 @@ async def update_model_settings(
         current_settings.embedding_audio_max_seconds = (
             request.embedding_audio_max_seconds
         )
+    if "compaction_draft_enabled" in sent:
+        current_settings.compaction_draft_enabled = request.compaction_draft_enabled
+    if "compaction_draft_tier2_enabled" in sent:
+        current_settings.compaction_draft_tier2_enabled = (
+            request.compaction_draft_tier2_enabled
+        )
+    if "compaction_draft_enabled" in sent and entry.engine is not None:
+        async_core = getattr(entry.engine, "_engine", None)
+        core = getattr(async_core, "engine", None) if async_core is not None else None
+        sched = getattr(core, "scheduler", None) if core is not None else None
+        if sched is not None and hasattr(sched, "config"):
+            sched.config.compaction_draft_model_override = (
+                current_settings.compaction_draft_enabled
+            )
 
     if is_diffusion_model:
         _sanitize_diffusion_model_settings(current_settings)
@@ -5423,6 +5450,7 @@ def _global_settings_response(global_settings):
         "idle_timeout": {
             "idle_timeout_seconds": global_settings.idle_timeout.idle_timeout_seconds,
         },
+        "compaction_draft": global_settings.compaction_draft.to_dict(),
     }
 
 
@@ -6609,6 +6637,90 @@ async def update_global_settings(
         else:
             logger.info("Idle timeout disabled")
 
+    compaction_changed = False
+    if request.compaction_draft_scope is not None:
+        scope_val = request.compaction_draft_scope.strip().lower()
+        if scope_val not in {"session", "repo"}:
+            raise HTTPException(
+                status_code=400,
+                detail="compaction_draft_scope must be 'session' or 'repo'",
+            )
+        global_settings.compaction_draft.compaction_draft_scope = scope_val
+        compaction_changed = True
+    if request.compaction_draft_enabled is not None:
+        global_settings.compaction_draft.compaction_draft_enabled = bool(
+            request.compaction_draft_enabled
+        )
+        compaction_changed = True
+    if request.compaction_draft_tier2_enabled is not None:
+        global_settings.compaction_draft.compaction_draft_tier2_enabled = bool(
+            request.compaction_draft_tier2_enabled
+        )
+        compaction_changed = True
+    if request.compaction_draft_session_ttl_s is not None:
+        global_settings.compaction_draft.compaction_draft_session_ttl_s = float(
+            request.compaction_draft_session_ttl_s
+        )
+        compaction_changed = True
+    if request.compaction_draft_max_disk_mb is not None:
+        global_settings.compaction_draft.compaction_draft_max_disk_mb = int(
+            request.compaction_draft_max_disk_mb
+        )
+        compaction_changed = True
+    if request.compaction_draft_idle_delay_s is not None:
+        global_settings.compaction_draft.compaction_draft_idle_delay_s = float(
+            request.compaction_draft_idle_delay_s
+        )
+        compaction_changed = True
+    if request.compaction_draft_min_gate_delta is not None:
+        global_settings.compaction_draft.compaction_draft_min_gate_delta = float(
+            request.compaction_draft_min_gate_delta
+        )
+        compaction_changed = True
+    if compaction_changed:
+        from ..server import _server_state
+
+        pool = _server_state.engine_pool
+        if pool is not None:
+            pool_config = getattr(pool, "_scheduler_config", None)
+            if pool_config is not None:
+                pool_config.compaction_draft_enabled = (
+                    global_settings.compaction_draft.compaction_draft_enabled
+                )
+                pool_config.compaction_draft_scope = (
+                    global_settings.compaction_draft.compaction_draft_scope
+                )
+                pool_config.compaction_draft_session_ttl_s = (
+                    global_settings.compaction_draft.compaction_draft_session_ttl_s
+                )
+                pool_config.compaction_draft_max_disk_mb = (
+                    global_settings.compaction_draft.compaction_draft_max_disk_mb
+                )
+            for _mid, entry in (getattr(pool, "_entries", None) or {}).items():
+                if entry is None or entry.engine is None:
+                    continue
+                async_core = getattr(entry.engine, "_engine", None)
+                core = (
+                    getattr(async_core, "engine", None)
+                    if async_core is not None
+                    else None
+                )
+                sched = getattr(core, "scheduler", None) if core is not None else None
+                if sched is not None and hasattr(sched, "config"):
+                    sched.config.compaction_draft_enabled = (
+                        global_settings.compaction_draft.compaction_draft_enabled
+                    )
+                    sched.config.compaction_draft_scope = (
+                        global_settings.compaction_draft.compaction_draft_scope
+                    )
+                    sched.config.compaction_draft_session_ttl_s = (
+                        global_settings.compaction_draft.compaction_draft_session_ttl_s
+                    )
+                    sched.config.compaction_draft_max_disk_mb = (
+                        global_settings.compaction_draft.compaction_draft_max_disk_mb
+                    )
+        runtime_applied.append("compaction_draft")
+
     # Apply auth settings (API key change)
     if request.api_key is not None:
         from ..server import _server_state
@@ -7790,9 +7902,111 @@ class RepoNgramPrewarmRequest(BaseModel):
     repo_id: str
     model: Optional[str] = None
     vocab_key: Optional[str] = None
+    session_id: Optional[str] = None
+    ttl_s: Optional[float] = None
     texts: list[str] | None = None
     token_sequences: list[list[int]] | None = None
     weight: int = 1
+
+
+class CompactionSpanRequest(BaseModel):
+    """Single text span extracted during client compaction."""
+
+    text: str
+    source_kind: str = "summary"
+    weight: int = 1
+    file_path_hash: str = ""
+
+
+class CompactionBundleRequest(BaseModel):
+    """Request body for POST /admin/api/draft/compaction."""
+
+    repo_id: str
+    session_id: str = ""
+    vocab_key: Optional[str] = None
+    model: Optional[str] = None
+    trigger: str = "compact"
+    spans: list[CompactionSpanRequest]
+
+
+_REDACTED_MARKER_RE = re.compile(r"\[REDACTED:[^\]]+\]")
+
+
+def _strip_redacted_markers(text: str) -> str:
+    return _REDACTED_MARKER_RE.sub("", text)
+
+
+def _compaction_draft_enabled_for(model_id: Optional[str] = None) -> tuple[bool, Any]:
+    gs = _get_global_settings() if _get_global_settings else None
+    enabled = (
+        bool(gs.compaction_draft.compaction_draft_enabled) if gs is not None else False
+    )
+    if model_id and _get_settings_manager is not None:
+        sm = _get_settings_manager()
+        if sm is not None:
+            ms = sm.get_settings(model_id)
+            if ms is not None and ms.compaction_draft_enabled is not None:
+                enabled = bool(ms.compaction_draft_enabled)
+    return enabled, gs
+
+
+def _resolve_compaction_target(
+    requested_model: Optional[str],
+    requested_vocab_key: Optional[str],
+) -> tuple[str, Any]:
+    loaded_tokenizers = _iter_loaded_tokenizers()
+    if not loaded_tokenizers:
+        raise HTTPException(
+            status_code=400,
+            detail="No loaded model tokenizer available to encode compaction spans.",
+        )
+    caller_vk = (requested_vocab_key or "").strip()
+    tokenizer = None
+    resolved_vk = ""
+    if requested_model:
+        for mid, vk, tok in loaded_tokenizers:
+            if mid == requested_model:
+                resolved_vk = vk
+                tokenizer = tok
+                break
+        if tokenizer is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Requested model is not loaded: {requested_model}",
+            )
+    elif len(loaded_tokenizers) == 1:
+        _, resolved_vk, tokenizer = loaded_tokenizers[0]
+    elif caller_vk:
+        for _, vk, tok in loaded_tokenizers:
+            if vk == caller_vk:
+                resolved_vk = vk
+                tokenizer = tok
+                break
+        if tokenizer is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"vocab_key mismatch: '{caller_vk}' does not match any loaded model.",
+            )
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Multiple models loaded; specify model or vocab_key.",
+        )
+
+    if caller_vk and caller_vk != resolved_vk:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"vocab_key mismatch: caller provided '{caller_vk}', "
+                f"resolved model uses '{resolved_vk}'."
+            ),
+        )
+    if not callable(getattr(tokenizer, "encode", None)):
+        raise HTTPException(
+            status_code=400,
+            detail="Resolved model tokenizer does not support encode().",
+        )
+    return resolved_vk, tokenizer
 
 
 @router.get("/api/dragonfly-status")
@@ -7901,6 +8115,46 @@ async def prewarm_repo_ngram(
                 if encoded:
                     sequences.append([int(t) for t in encoded])
 
+    session_id = (payload.session_id or "").strip()
+    compaction_enabled, gs = _compaction_draft_enabled_for(payload.model)
+    if session_id and compaction_enabled:
+        ttl_s = (
+            float(payload.ttl_s)
+            if payload.ttl_s is not None and payload.ttl_s > 0
+            else float(
+                gs.compaction_draft.compaction_draft_session_ttl_s
+                if gs is not None
+                else 900.0
+            )
+        )
+        max_disk_mb = (
+            int(gs.compaction_draft.compaction_draft_max_disk_mb)
+            if gs is not None
+            else 512
+        )
+        max_disk_bytes = max(1024, max_disk_mb * 1024 * 1024)
+        overlay = _session_suffix_mod.get_session_suffix_manager().get_or_create(
+            repo_id,
+            vocab_key,
+            session_id,
+            base_ttl_s=ttl_s,
+            persist=True,
+        )
+        tokens_ingested = 0
+        weight = max(1, int(payload.weight))
+        for seq in sequences:
+            tokens_ingested += overlay.ingest_tokens(seq, weight=weight)
+        overlay.save(max_disk_bytes=max_disk_bytes)
+        st = overlay.stats_dict()
+        return {
+            "status": "ok",
+            "repo_id": repo_id,
+            "session_id": session_id,
+            "vocab_key": vocab_key,
+            "tokens_ingested": tokens_ingested,
+            "overlay_tokens": st["token_count"],
+        }
+
     table = get_repo_ngram_manager().get_or_create(repo_id, vocab_key)
     result = table.prewarm_sequences(sequences, weight=payload.weight, persist=True)
     return {
@@ -7908,6 +8162,132 @@ async def prewarm_repo_ngram(
         "repo_id": repo_id,
         "vocab_key": vocab_key,
         **result,
+    }
+
+
+@router.post("/api/draft/compaction")
+async def ingest_compaction_bundle(
+    payload: CompactionBundleRequest,
+    is_admin: bool = Depends(require_admin),
+):
+    """Ingest compacted session context spans into the Tier 1b session suffix overlay."""
+    compaction_enabled, gs = _compaction_draft_enabled_for(payload.model)
+    if not compaction_enabled:
+        raise HTTPException(
+            status_code=403,
+            detail="Compaction drafting is disabled.",
+        )
+
+    _record_dragonfly_activity()
+
+    repo_id = payload.repo_id.strip()
+    if not repo_id:
+        raise HTTPException(status_code=400, detail="repo_id must not be empty")
+
+    vocab_key, tokenizer = _resolve_compaction_target(
+        payload.model, payload.vocab_key
+    )
+    scope = (
+        gs.compaction_draft.compaction_draft_scope if gs is not None else "session"
+    )
+    session_key = "__repo__" if scope == "repo" else payload.session_id.strip()
+    if not session_key:
+        raise HTTPException(
+            status_code=400,
+            detail="session_id must not be empty when compaction_draft_scope is 'session'.",
+        )
+
+    ttl_s = (
+        float(gs.compaction_draft.compaction_draft_session_ttl_s)
+        if gs is not None
+        else 900.0
+    )
+    max_disk_mb = (
+        int(gs.compaction_draft.compaction_draft_max_disk_mb)
+        if gs is not None
+        else 512
+    )
+    max_disk_bytes = max(1024, max_disk_mb * 1024 * 1024)
+
+    mgr = _session_suffix_mod.get_session_suffix_manager()
+    overlay = mgr.get_or_create(
+        repo_id,
+        vocab_key,
+        session_key,
+        base_ttl_s=ttl_s,
+        persist=True,
+    )
+
+    spans_ingested = 0
+    tokens_ingested = 0
+    for span in payload.spans:
+        cleaned = _strip_redacted_markers(span.text).strip()
+        if len(cleaned) < 3:
+            continue
+        encoded = tokenizer.encode(cleaned, add_special_tokens=False)
+        if not encoded:
+            continue
+        token_ids = [int(t) for t in encoded]
+        span_hash = (
+            f"{span.source_kind}:{span.file_path_hash}"
+            if span.file_path_hash
+            else None
+        )
+        added = overlay.ingest_tokens(
+            token_ids,
+            weight=max(1, int(span.weight)),
+            span_hash=span_hash,
+        )
+        spans_ingested += 1
+        tokens_ingested += added
+
+    overlay.save(max_disk_bytes=max_disk_bytes)
+    st = overlay.stats_dict()
+    summary = mgr.summary()
+    return {
+        "status": "ok",
+        "repo_id": repo_id,
+        "session_id": session_key,
+        "vocab_key": vocab_key,
+        "spans_ingested": spans_ingested,
+        "tokens_ingested": tokens_ingested,
+        "overlay_tokens": st["token_count"],
+        "active_overlays": summary["session_count"],
+    }
+
+
+@router.get("/api/draft/compaction/stats")
+async def get_compaction_draft_stats(
+    repo_id: str = "",
+    is_admin: bool = Depends(require_admin),
+):
+    """Return Tier 1b session suffix overlay statistics and compaction draft status."""
+    gs = _get_global_settings() if _get_global_settings else None
+    mgr = _session_suffix_mod.get_session_suffix_manager()
+    summary = mgr.summary(repo_id=repo_id.strip())
+    sessions = summary.get("sessions", [])
+    totals = {k: v for k, v in summary.items() if k != "sessions"}
+    return {
+        "enabled": bool(gs.compaction_draft.compaction_draft_enabled)
+        if gs is not None
+        else False,
+        "tier2_enabled": bool(gs.compaction_draft.compaction_draft_tier2_enabled)
+        if gs is not None
+        else False,
+        "scope": gs.compaction_draft.compaction_draft_scope
+        if gs is not None
+        else "session",
+        "active_overlays": int(summary.get("session_count", 0)),
+        "overlays": sessions,
+        "totals": totals,
+        "tier2": {
+            "jobs_queued": 0,
+            "jobs_completed": 0,
+            "jobs_preempted": 0,
+            "promotions": 0,
+            "rollbacks": 0,
+            "spool_bytes": 0,
+        },
     }
 
 

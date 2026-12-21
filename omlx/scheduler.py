@@ -71,6 +71,7 @@ from .exceptions import (
     describe_ceiling_binding,
     is_cache_corruption_error,
 )
+from . import settings as _settings
 from .memory_monitor import _ane_prefill_transient_bytes, _prefill_scratch_requirements
 from .model_settings import is_qwen4_exp_model_type
 from .patches.inkling2 import INKLING2_MODEL_TYPES
@@ -79,6 +80,7 @@ from .patches.inkling2.kernels import (
 )
 from .patches.mlx_lm_mtp import prompt_priming as _mtp_priming
 from .patches.mlx_lm_mtp import repo_ngram as _repo_ngram
+from .patches.mlx_lm_mtp import session_suffix as _session_suffix
 from .patches.mlx_lm_mtp.batch_generator import _drafter_for as _block_drafter_for
 from .patches.mlx_lm_mtp.batch_generator import interrupt_batch_timing
 from .patches.vlm_batch_kv_capacity import (
@@ -2182,6 +2184,13 @@ class SchedulerConfig:
     # GC/cleanup settings (memory optimization)
     gc_cleanup_interval: int = 0  # Steps between gc.collect() calls (0=disabled)
     mlx_cache_cleanup_interval: int = 512  # Steps between mx.clear_cache() calls
+
+    # Compaction-aware Tier 1b session suffix drafting
+    compaction_draft_enabled: bool = False
+    compaction_draft_model_override: bool | None = None
+    compaction_draft_scope: str = "session"
+    compaction_draft_session_ttl_s: float = 900.0
+    compaction_draft_max_disk_mb: int = 512
 
 
 @dataclass
@@ -6369,6 +6378,35 @@ class Scheduler:
                     )
         ingest_ms = max(0.0, (time.perf_counter() - t_ingest) * 1000.0)
         _repo_ngram.bind_uid(self.model, uid, table)
+        compaction_override = getattr(
+            self.config, "compaction_draft_model_override", None
+        )
+        gs = _settings._global_settings
+        if compaction_override is not None:
+            compaction_enabled = bool(compaction_override)
+        elif gs is not None:
+            compaction_enabled = bool(gs.compaction_draft.compaction_draft_enabled)
+        else:
+            compaction_enabled = bool(
+                getattr(self.config, "compaction_draft_enabled", False)
+            )
+        scope = (
+            gs.compaction_draft.compaction_draft_scope
+            if gs is not None
+            else getattr(self.config, "compaction_draft_scope", "session")
+        )
+        raw_session_id = getattr(params, "ngram_session_id", None)
+        session_key = (
+            raw_session_id.strip() if isinstance(raw_session_id, str) else ""
+        )
+        if not session_key and scope == "repo":
+            session_key = "__repo__"
+        if compaction_enabled and session_key:
+            overlay = _session_suffix.get_session_suffix_manager().get(
+                repo_id, vocab_key, session_key
+            )
+            if overlay is not None:
+                _repo_ngram.bind_uid_session_overlay(self.model, uid, overlay)
         _repo_ngram.record_uid_ingest(
             self.model,
             uid,
