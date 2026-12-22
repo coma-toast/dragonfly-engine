@@ -3,16 +3,26 @@
 
 from __future__ import annotations
 
+import json
 import math
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
-from mlx_lm.models.cache import KVCache
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from mlx_lm.models.cache import ArraysCache, KVCache, RotatingKVCache
 
+from omlx import server as omlx_server
+from omlx.admin.auth import require_admin
+from omlx.admin.routes import router as admin_router
+from omlx.cache.hybrid_cache import ModelCacheConfig
+from omlx.cache.kv_hashmap_index import DiskTextRef, KVIndexEntry
 from omlx.cache.kv_hashmap_rerope import (
     DEFAULT_DETACHED_SSD_FRACTION,
     DEFAULT_SINK_PREFIX_TOKENS,
@@ -21,15 +31,24 @@ from omlx.cache.kv_hashmap_rerope import (
     SINK_PREFIX_V1_ID,
     DetachedChunkStore,
     LayerRoPESpec,
+    PathBEligibilityResult,
     apply_layer_rope,
     apply_sparse_positions_rope,
     build_detached_chunk,
+    check_path_b_eligibility,
     extract_layer_rope_specs,
     hydrate_detached_chunk_and_repair,
     invert_layer_rope,
     make_detached_chunk_id,
+    rerope_qsa_cache_state,
+    resolve_with_path_b_or_fallback,
 )
-from omlx.cache.kv_index_runtime import KVIndexRuntime
+from omlx.cache.kv_index_runtime import KVIndexRuntime, set_kv_index_runtime
+from omlx.cache.paged_ssd_cache import _cache_compat_signature
+from omlx.cache.type_handlers import Qwen4QSAKVCacheHandler
+from omlx.engine.base import GenerationOutput
+from omlx.patches.mlx_vlm_qwen4_exp_compat import apply_mlx_vlm_qwen4_exp_compat_patch
+from omlx.settings import GlobalSettings
 
 
 class _FixtureAttention(nn.Module):
@@ -543,3 +562,466 @@ def test_step9_end_to_end_detached_chunk_hydration_and_repair(
     stats = runtime.stats(None)
     assert int(stats["kv_index_hits_path_b"]) >= 1
     assert int(stats["detached_ssd_bytes"]) <= budget
+
+
+def _seed_fallback_runtime(tmp_path: Path) -> tuple[KVIndexRuntime, str]:
+    runtime = KVIndexRuntime(
+        db_path=tmp_path / "kv_fallback.db",
+        blob_dir=tmp_path / "blobs",
+    )
+    key = "sha256:fallback00000001"
+    runtime.index.put(
+        KVIndexEntry(
+            key=key,
+            key_kind="content_chunk",
+            summary_stub=f"[kv:{key} | fallback | 12t]",
+            token_count=12,
+            disk_text_ref=DiskTextRef(kind="blob", ref_or_path=""),
+            session_id="sess-fb",
+        ),
+        raw_text="PATH_A_FALLBACK_TEXT",
+        path_a=True,
+    )
+    return runtime, key
+
+
+def test_path_b_eligibility_signature_mismatch_and_fallback(tmp_path: Path) -> None:
+    runtime, key = _seed_fallback_runtime(tmp_path)
+    try:
+        cache_config = ModelCacheConfig.from_type_list(
+            ["KVCache"] * 4, model_name="fixture-4l"
+        )
+        expected_sig = _cache_compat_signature(
+            model_name="fixture-4l",
+            num_layers=4,
+            block_size=16,
+            layer_cache_types=["KVCache"] * 4,
+            payload_layout=PAYLOAD_LAYOUT_DETACHED_V1,
+        )
+        stored_sig = _cache_compat_signature(
+            model_name="fixture-4l-other",
+            num_layers=4,
+            block_size=16,
+            layer_cache_types=["KVCache"] * 4,
+            payload_layout=PAYLOAD_LAYOUT_DETACHED_V1,
+        )
+        elig = check_path_b_eligibility(
+            cache_config=cache_config,
+            expected_signature=expected_sig,
+            stored_signature=stored_sig,
+        )
+        assert isinstance(elig, PathBEligibilityResult)
+        assert elig.eligible is False
+        assert elig.reason == "signature_mismatch"
+        assert elig.fallback_mode == "path_a"
+
+        res = resolve_with_path_b_or_fallback(
+            [key],
+            runtime=runtime,
+            session_id="sess-fb",
+            cache_config=cache_config,
+            expected_signature=expected_sig,
+            stored_signature=stored_sig,
+        )
+        assert res.used_path == "path_a"
+        assert res.fallback_reason == "signature_mismatch"
+        assert res.text_batch is not None
+        assert res.text_batch.items[key].text == "PATH_A_FALLBACK_TEXT"
+        stats = runtime.stats(None)
+        assert stats["kv_index_fallbacks_to_path_a"] == {"signature_mismatch": 1}
+    finally:
+        runtime.index.close()
+
+
+@pytest.mark.parametrize("packed_type", ["TurboQuantKVCache", "Affine4KVCache"])
+def test_path_b_eligibility_packed_kv_cache_types(
+    tmp_path: Path, packed_type: str
+) -> None:
+    runtime, key = _seed_fallback_runtime(tmp_path)
+    try:
+        cache_config = ModelCacheConfig.from_type_list(
+            [packed_type] * 4, model_name="fixture-packed"
+        )
+        assert cache_config.supports_full_block_slicing() is True
+        elig = check_path_b_eligibility(cache_config=cache_config)
+        assert elig.eligible is False
+        assert elig.reason == "packed_kv_cache"
+
+        res = resolve_with_path_b_or_fallback(
+            [key],
+            runtime=runtime,
+            session_id="sess-fb",
+            cache_config=cache_config,
+        )
+        assert res.used_path == "path_a"
+        assert res.fallback_reason == "packed_kv_cache"
+        assert res.text_batch is not None
+        assert res.text_batch.items[key].text == "PATH_A_FALLBACK_TEXT"
+        stats = runtime.stats(None)
+        assert stats["kv_index_fallbacks_to_path_a"] == {"packed_kv_cache": 1}
+    finally:
+        runtime.index.close()
+
+
+def test_path_b_eligibility_non_sliceable_gemma4_rotating_hybrid(
+    tmp_path: Path,
+) -> None:
+    runtime, key = _seed_fallback_runtime(tmp_path)
+    try:
+        cache_config = ModelCacheConfig.from_cache_list(
+            [KVCache(), RotatingKVCache(max_size=128)],
+            model_name="gemma-4",
+        )
+        assert cache_config.supports_full_block_slicing() is False
+        elig = check_path_b_eligibility(cache_config=cache_config)
+        assert elig.eligible is False
+        assert elig.reason == "non_sliceable_hybrid_cache"
+
+        res = resolve_with_path_b_or_fallback(
+            [key],
+            runtime=runtime,
+            session_id="sess-fb",
+            cache_config=cache_config,
+        )
+        assert res.used_path == "path_a"
+        assert res.fallback_reason == "non_sliceable_hybrid_cache"
+        assert res.text_batch is not None
+        assert res.text_batch.items[key].text == "PATH_A_FALLBACK_TEXT"
+        stats = runtime.stats(None)
+        assert stats["kv_index_fallbacks_to_path_a"] == {
+            "non_sliceable_hybrid_cache": 1
+        }
+    finally:
+        runtime.index.close()
+
+
+def test_path_b_eligibility_non_sliceable_qwen4_arrays_qsa_and_bounds(
+    tmp_path: Path,
+) -> None:
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp.language import QSAKVCache
+
+    runtime, key = _seed_fallback_runtime(tmp_path)
+    try:
+        cache_config = ModelCacheConfig.from_cache_list(
+            [ArraysCache(size=2), QSAKVCache()],
+            model_name="qwen4-hybrid",
+        )
+        assert cache_config.supports_full_block_slicing() is False
+        elig = check_path_b_eligibility(cache_config=cache_config)
+        assert elig.eligible is False
+        assert elig.reason == "non_sliceable_hybrid_cache"
+
+        res = resolve_with_path_b_or_fallback(
+            [key],
+            runtime=runtime,
+            session_id="sess-fb",
+            cache_config=cache_config,
+        )
+        assert res.used_path == "path_a"
+        assert res.fallback_reason == "non_sliceable_hybrid_cache"
+        assert runtime.stats(None)["kv_index_fallbacks_to_path_a"] == {
+            "non_sliceable_hybrid_cache": 1
+        }
+
+        sliceable_cfg = ModelCacheConfig.from_type_list(
+            ["KVCache"] * 2, model_name="qwen4-qsa-only"
+        )
+        sig = _cache_compat_signature(
+            model_name="qwen4-qsa-only",
+            num_layers=2,
+            block_size=16,
+            layer_cache_types=["KVCache"] * 2,
+            payload_layout=PAYLOAD_LAYOUT_DETACHED_V1,
+        )
+        yarn_elig = check_path_b_eligibility(
+            cache_config=sliceable_cfg,
+            expected_signature=sig,
+            stored_signature=sig,
+            expected_yarn_revision="yarn-1.2",
+            stored_yarn_revision=None,
+        )
+        assert yarn_elig.eligible is False
+        assert yarn_elig.reason == "yarn_mismatch"
+
+        bounds_elig = check_path_b_eligibility(
+            cache_config=sliceable_cfg,
+            expected_signature=sig,
+            stored_signature=sig,
+            pos_new=4000,
+            chunk_len=256,
+            max_position_embeddings=4096,
+        )
+        assert bounds_elig.eligible is False
+        assert bounds_elig.reason == "position_out_of_bounds"
+
+        store = DetachedChunkStore(
+            tmp_path / "store",
+            ssd_cache_max_size_bytes=1024 * 1024,
+        )
+        missing_elig = check_path_b_eligibility(
+            cache_config=sliceable_cfg,
+            expected_signature=sig,
+            stored_signature=sig,
+            pos_new=100,
+            chunk_len=64,
+            max_position_embeddings=4096,
+            store=store,
+            chunk_id="sink_prefix_v1_missing",
+        )
+        assert missing_elig.eligible is False
+        assert missing_elig.reason == "detached_chunk_missing"
+    finally:
+        runtime.index.close()
+
+
+@pytest.mark.parametrize("mrope", [False, True])
+def test_rerope_qsa_cache_state_preserves_raw_index_keys_and_invalidates_pool(
+    mrope: bool,
+) -> None:
+    assert apply_mlx_vlm_qwen4_exp_compat_patch() or True
+    from mlx_vlm.models.qwen4_exp.language import QSAKVCache
+
+    mx.random.seed(77)
+    batch_size = 1
+    n_kv_heads = 2
+    seq_len = 8
+    head_dim = 64
+    index_dim = 32
+    orig_offset = 4
+    new_offset = 512
+
+    spec = LayerRoPESpec(
+        layer_idx=0,
+        rotary_dim=48,
+        traditional=False,
+        base=10000.0,
+        scale=1.0,
+    )
+    k_pre = mx.random.normal((batch_size, n_kv_heads, seq_len, head_dim)).astype(
+        mx.float16
+    )
+    k_orig = apply_layer_rope(k_pre, spec, offset=orig_offset).astype(mx.float16)
+    v_orig = mx.random.normal((batch_size, n_kv_heads, seq_len, head_dim)).astype(
+        mx.float16
+    )
+    raw_index_keys = mx.random.normal((batch_size, seq_len, index_dim)).astype(
+        mx.float16
+    )
+    if mrope:
+        base_pos = mx.arange(orig_offset, orig_offset + seq_len, dtype=mx.int32)
+        orig_pos = mx.broadcast_to(
+            base_pos[None, None, :], (3, batch_size, seq_len)
+        )
+    else:
+        orig_pos = mx.arange(orig_offset, orig_offset + seq_len, dtype=mx.int32)[
+            None, :
+        ]
+
+    cache = QSAKVCache()
+    cache.state = (k_orig, v_orig, raw_index_keys, orig_pos)
+    cache._pooled_index_keys = mx.ones((batch_size, 2, index_dim), dtype=mx.float16)
+    cache._pooled_index_offset = 2
+
+    updated = rerope_qsa_cache_state(
+        cache,
+        spec,
+        orig_offset=orig_offset,
+        new_offset=new_offset,
+    )
+    new_keys, new_values, new_index_keys, new_pos = updated
+
+    assert cache._pooled_index_keys is None
+    assert cache._pooled_index_offset == 0
+    assert mx.array_equal(new_index_keys, raw_index_keys)
+    assert mx.array_equal(new_values, v_orig)
+    assert mx.array_equal(new_pos, orig_pos + (new_offset - orig_offset))
+
+    expected_keys = apply_layer_rope(k_pre, spec, offset=new_offset).astype(
+        mx.float16
+    )
+    max_key_err = float(
+        mx.max(
+            mx.abs(new_keys.astype(mx.float32) - expected_keys.astype(mx.float32))
+        ).item()
+    )
+    assert max_key_err < 2e-2
+
+    handler = Qwen4QSAKVCacheHandler()
+    serialized = handler.serialize_state(cache)
+    assert Qwen4QSAKVCacheHandler._validate_serialized_state(serialized) == seq_len
+
+
+def _make_admin_test_app() -> FastAPI:
+    app = FastAPI()
+    app.include_router(admin_router)
+    app.dependency_overrides[require_admin] = lambda: True
+    return app
+
+
+@pytest.mark.parametrize("kv_mode", ["research_rerope", "fast_path"])
+def test_admin_stats_fallbacks_and_serving_research_rerope_vs_fast_path(
+    tmp_path: Path,
+    kv_mode: str,
+) -> None:
+    runtime, key = _seed_fallback_runtime(tmp_path)
+    expand_key = "sha256:expandfb00000001"
+    runtime.index.put(
+        KVIndexEntry(
+            key=expand_key,
+            key_kind="content_chunk",
+            summary_stub=f"[kv:{expand_key} | inline | 10t]",
+            token_count=10,
+            disk_text_ref=DiskTextRef(kind="blob", ref_or_path=""),
+            session_id="sess-srv",
+        ),
+        raw_text="INLINE_EXPANDED_TEXT",
+        path_a=True,
+    )
+
+    gs = GlobalSettings(base_path=tmp_path)
+    gs.auth.allow_unauthenticated_inference = True
+    gs.cache.kv_index_enabled = True
+    gs.cache.kv_index_mode = kv_mode
+    gs.cache.kv_index_server_tool_loop = True
+    gs.cache.kv_index_inline_expand = True
+
+    class _FakeTok:
+        has_tool_calling = True
+        tool_call_start = None
+        tool_call_end = None
+        tool_parser = None
+        chat_template = "{% if role == 'tool' %}{{ tool_calls }}{% endif %}"
+        vocab_size = 32000
+        name_or_path = "gemma-4-test"
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [10] * max(1, len(text.split()))
+
+        def apply_chat_template(
+            self, messages: list[dict[str, object]], tokenize: bool = False, **_kw: object
+        ) -> str:
+            return " ".join(str(m.get("content") or "") for m in messages)
+
+    class _IneligibleServingEngine:
+        tokenizer = _FakeTok()
+        model_type = "gemma4_unified"
+        supports_logprobs = False
+        is_diffusion_model = False
+        specprefill_draft_path = None
+        is_running = True
+        cache_config = ModelCacheConfig.from_cache_list(
+            [KVCache(), RotatingKVCache(max_size=128)],
+            model_name="gemma-4",
+        )
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def start(self) -> None:
+            return None
+
+        async def preflight_chat(self, _messages: object, **_kwargs: object) -> None:
+            return None
+
+        def count_tokens(self, _messages: object, **_kwargs: object) -> int:
+            return 16
+
+        def count_chat_tokens(self, *_args: object, **_kwargs: object) -> int:
+            return 16
+
+        async def chat(
+            self, messages: list[dict[str, object]], **_kwargs: object
+        ) -> GenerationOutput:
+            self.calls += 1
+            if self.calls == 1:
+                assert "INLINE_EXPANDED_TEXT" in str(messages[-1]["content"])
+                return GenerationOutput(
+                    text="",
+                    finish_reason="tool_calls",
+                    prompt_tokens=32,
+                    completion_tokens=8,
+                    cached_tokens=8,
+                    tool_calls=[
+                        {
+                            "id": "call_fb_1",
+                            "name": "kv_lookup",
+                            "arguments": json.dumps({"keys": [key]}),
+                        }
+                    ],
+                )
+            return GenerationOutput(
+                text="DONE_OK",
+                finish_reason="stop",
+                prompt_tokens=48,
+                completion_tokens=4,
+                cached_tokens=32,
+            )
+
+    fake_engine = _IneligibleServingEngine()
+
+    async def _noop_async() -> None:
+        return None
+
+    fake_pool = SimpleNamespace(
+        _entries={},
+        get_entry=lambda _m: None,
+        resolve_model_id=lambda m, *_a, **_kw: m,
+        preload_pinned_models=_noop_async,
+        shutdown=_noop_async,
+    )
+
+    async def _fake_get_engine(
+        _model: str, lease: object = None, allow_embedding: bool = False
+    ) -> _IneligibleServingEngine:
+        return fake_engine
+
+    prev_gs = omlx_server._server_state.global_settings
+    prev_pool = omlx_server._server_state.engine_pool
+    omlx_server._server_state.global_settings = gs
+    omlx_server._server_state.engine_pool = fake_pool
+    set_kv_index_runtime(runtime)
+    admin_app = _make_admin_test_app()
+    try:
+        with (
+            patch.object(omlx_server, "get_engine_for_model", _fake_get_engine),
+            patch.object(omlx_server, "validate_context_window", lambda *_a, **_kw: None),
+            patch("omlx.admin.routes._get_global_settings", return_value=gs),
+            patch("omlx.admin.routes._get_settings_manager", return_value=None),
+            TestClient(omlx_server.app) as srv_client,
+            TestClient(admin_app) as adm_client,
+        ):
+            resp = srv_client.post(
+                "/v1/chat/completions",
+                headers={"X-oMLX-Session-Id": "sess-srv"},
+                json={
+                    "model": "gemma-4-12B-it-oQ4e-mtp",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": f"Check [expand:{expand_key}] and {key}",
+                        }
+                    ],
+                    "max_tokens": 32,
+                    "stream": False,
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["choices"][0]["message"]["content"] == "DONE_OK"
+            assert fake_engine.calls == 2
+
+            stats_resp = adm_client.get("/admin/api/cache/kv-index/stats")
+            assert stats_resp.status_code == 200
+            stats = stats_resp.json()
+            assert stats["mode"] == kv_mode
+            if kv_mode == "research_rerope":
+                assert stats["kv_index_fallbacks_to_path_a"] == {
+                    "non_sliceable_hybrid_cache": 2
+                }
+            else:
+                assert stats["kv_index_fallbacks_to_path_a"] == {}
+    finally:
+        omlx_server._server_state.global_settings = prev_gs
+        omlx_server._server_state.engine_pool = prev_pool
+        set_kv_index_runtime(None)
+        runtime.index.close()
