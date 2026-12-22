@@ -48,6 +48,7 @@ from .._version import __version__ as _omlx_version
 from ..api.markitdown import MARKITDOWN_MODEL_ID, markitdown_model_visible
 from ..api.openai_models import _coerce_tool_call_arguments
 from ..api.utils import _try_parse_json
+from ..cache.kv_index_runtime import KV_INDEX_MODES, get_kv_index_runtime
 from ..engine.splash import (
     EXTERNAL_ENGINES,
     SPLASH_INSTALL_HINT,
@@ -885,6 +886,19 @@ class GlobalSettingsRequest(BaseModel):
     gdn_sidecar_precision: str | None = None
     hot_cache_max_size: str | None = None  # "0" = disabled, "8GB", etc.
     initial_cache_blocks: int | None = None  # Starting blocks (requires restart)
+    kv_index_enabled: bool | None = None
+    kv_index_mode: str | None = None
+    kv_index_active_tail_turns: int | None = None
+    kv_index_server_tool_loop: bool | None = None
+    kv_index_inline_expand: bool | None = None
+    kv_index_enable_specprefill_path_a_plus: bool | None = None
+    kv_index_detached_ssd_fraction: float | None = None
+    kv_index_max_hydrated_tokens_per_turn: int | None = None
+    kv_index_max_lookups_per_turn: int | None = None
+    kv_index_max_expansion_depth: int | None = None
+    kv_index_recompute_ratio: float | None = None
+    kv_index_stub_max_tokens: int | None = None
+    kv_index_ttl_seconds: int | None = None
 
     # MCP settings
     mcp_config: str | None = None
@@ -5327,6 +5341,29 @@ def _global_settings_response(global_settings):
             "gdn_sidecar_precision": global_settings.cache.gdn_sidecar_state_dtype,
             "hot_cache_max_size": global_settings.cache.hot_cache_max_size,
             "initial_cache_blocks": global_settings.cache.initial_cache_blocks,
+            "kv_index_enabled": global_settings.cache.kv_index_enabled,
+            "kv_index_mode": global_settings.cache.kv_index_mode,
+            "kv_index_active_tail_turns": global_settings.cache.kv_index_active_tail_turns,
+            "kv_index_server_tool_loop": global_settings.cache.kv_index_server_tool_loop,
+            "kv_index_inline_expand": global_settings.cache.kv_index_inline_expand,
+            "kv_index_enable_specprefill_path_a_plus": (
+                global_settings.cache.kv_index_enable_specprefill_path_a_plus
+            ),
+            "kv_index_detached_ssd_fraction": (
+                global_settings.cache.kv_index_detached_ssd_fraction
+            ),
+            "kv_index_max_hydrated_tokens_per_turn": (
+                global_settings.cache.kv_index_max_hydrated_tokens_per_turn
+            ),
+            "kv_index_max_lookups_per_turn": (
+                global_settings.cache.kv_index_max_lookups_per_turn
+            ),
+            "kv_index_max_expansion_depth": (
+                global_settings.cache.kv_index_max_expansion_depth
+            ),
+            "kv_index_recompute_ratio": global_settings.cache.kv_index_recompute_ratio,
+            "kv_index_stub_max_tokens": global_settings.cache.kv_index_stub_max_tokens,
+            "kv_index_ttl_seconds": global_settings.cache.kv_index_ttl_seconds,
         },
         "mcp": {
             "config_path": global_settings.mcp.config_path,
@@ -6096,6 +6133,78 @@ async def update_global_settings(
             os.environ["OMLX_QWEN35_ANE_COMPILE_CACHE"] = "1"
         else:
             os.environ.pop("OMLX_QWEN35_ANE_COMPILE_CACHE", None)
+
+    normalized_kv_index_mode: str | None = None
+    if request.kv_index_mode is not None:
+        normalized_kv_index_mode = request.kv_index_mode.strip().lower()
+        if normalized_kv_index_mode not in KV_INDEX_MODES:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Invalid kv_index_mode: {request.kv_index_mode} "
+                    f"(must be one of {sorted(KV_INDEX_MODES)})"
+                ),
+            )
+    if request.kv_index_detached_ssd_fraction is not None:
+        frac = request.kv_index_detached_ssd_fraction
+        if not math.isfinite(frac) or not 0.0 <= frac <= 0.5:
+            raise HTTPException(
+                status_code=400,
+                detail="kv_index_detached_ssd_fraction must be between 0.0 and 0.5",
+            )
+    if request.kv_index_recompute_ratio is not None:
+        ratio = request.kv_index_recompute_ratio
+        if not math.isfinite(ratio) or not 0.0 <= ratio <= 1.0:
+            raise HTTPException(
+                status_code=400,
+                detail="kv_index_recompute_ratio must be between 0.0 and 1.0",
+            )
+    kv_index_int_fields = (
+        "kv_index_active_tail_turns",
+        "kv_index_max_hydrated_tokens_per_turn",
+        "kv_index_max_lookups_per_turn",
+        "kv_index_max_expansion_depth",
+        "kv_index_stub_max_tokens",
+        "kv_index_ttl_seconds",
+    )
+    for field_name in kv_index_int_fields:
+        val = getattr(request, field_name)
+        if val is not None and val <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{field_name} must be positive",
+            )
+    kv_index_changed = False
+    for field_name in (
+        "kv_index_enabled",
+        "kv_index_server_tool_loop",
+        "kv_index_inline_expand",
+        "kv_index_enable_specprefill_path_a_plus",
+    ):
+        val = getattr(request, field_name)
+        if val is not None:
+            setattr(global_settings.cache, field_name, bool(val))
+            kv_index_changed = True
+    if normalized_kv_index_mode is not None:
+        global_settings.cache.kv_index_mode = normalized_kv_index_mode
+        kv_index_changed = True
+    if request.kv_index_detached_ssd_fraction is not None:
+        global_settings.cache.kv_index_detached_ssd_fraction = float(
+            request.kv_index_detached_ssd_fraction
+        )
+        kv_index_changed = True
+    if request.kv_index_recompute_ratio is not None:
+        global_settings.cache.kv_index_recompute_ratio = float(
+            request.kv_index_recompute_ratio
+        )
+        kv_index_changed = True
+    for field_name in kv_index_int_fields:
+        val = getattr(request, field_name)
+        if val is not None:
+            setattr(global_settings.cache, field_name, int(val))
+            kv_index_changed = True
+    if kv_index_changed:
+        runtime_applied.append("kv_index")
 
     if cache_changed:
         success, msg = await _apply_cache_settings_runtime(
@@ -9269,6 +9378,47 @@ async def probe_cache(
         "ssd_hit_tokens": ssd_hit_tokens,
         "cold_tokens": max(total_tokens - ssd_hit_tokens, 0),
     }
+
+
+class KVIndexInvalidateRequest(BaseModel):
+    """Request body for POST /admin/api/cache/kv-index/invalidate."""
+
+    key: str = ""
+    file_path: str = ""
+    session_id: str = ""
+    repo_id: str = ""
+    all: bool = False
+
+
+@router.get("/api/cache/kv-index/stats")
+async def get_kv_index_stats(
+    repo_id: str = "",
+    is_admin: bool = Depends(require_admin),
+):
+    """Return KV HashMap Index configuration and telemetry counters."""
+    global_settings = _get_global_settings()
+    cache_settings = global_settings.cache if global_settings is not None else None
+    base_path = global_settings.base_path if global_settings is not None else None
+    return get_kv_index_runtime(base_path=base_path).stats(
+        cache_settings, repo_id=repo_id
+    )
+
+
+@router.post("/api/cache/kv-index/invalidate")
+async def invalidate_kv_index(
+    payload: KVIndexInvalidateRequest,
+    is_admin: bool = Depends(require_admin),
+):
+    """Invalidate matching KV HashMap Index entries."""
+    global_settings = _get_global_settings()
+    base_path = global_settings.base_path if global_settings is not None else None
+    return get_kv_index_runtime(base_path=base_path).invalidate(
+        key=payload.key,
+        file_path=payload.file_path,
+        session_id=payload.session_id,
+        repo_id=payload.repo_id,
+        clear_all=payload.all,
+    )
 
 
 # =============================================================================

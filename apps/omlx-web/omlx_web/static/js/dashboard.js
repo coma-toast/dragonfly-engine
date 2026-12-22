@@ -189,7 +189,7 @@
                 model: { model_dirs: [''], model_fallback: false, hide_helper_models: false, single_model_mode: false },
                 memory: { prefill_memory_guard: true, memory_guard_tier: 'balanced', memory_guard_custom_ceiling_gb: 0 },
                 scheduler: { max_concurrent_requests: 8, embedding_batch_size: 32, chunked_prefill: false, prefill_priority: 'context', concurrent_priority: 'balanced' },
-                cache: { enabled: true, ssd_cache_dir: '', ssd_cache_unavailable: false, ssd_cache_max_size: 'auto', hot_cache_max_size: '0', hot_cache_write_through: false, ane_compile_cache: false, initial_cache_blocks: 256, hot_cache_only: false, gdn_snapshot_storage: 'auto', gdn_ssd_split_enabled: true, gdn_ssd_pending_max_size: '512MB', gdn_sidecar_precision: 'fp32' },
+                cache: { enabled: true, ssd_cache_dir: '', ssd_cache_unavailable: false, ssd_cache_max_size: 'auto', hot_cache_max_size: '0', hot_cache_write_through: false, ane_compile_cache: false, initial_cache_blocks: 256, hot_cache_only: false, gdn_snapshot_storage: 'auto', gdn_ssd_split_enabled: true, gdn_ssd_pending_max_size: '512MB', gdn_sidecar_precision: 'fp32', kv_index_enabled: false, kv_index_mode: 'fast_path', kv_index_active_tail_turns: 2, kv_index_enable_specprefill_path_a_plus: true, kv_index_detached_ssd_fraction: 0.25 },
                 sampling: { max_context_window: 32768, max_context_window_policy: null, max_tokens: 32768, temperature: 1.0, top_p: 0.95, top_k: 0, repetition_penalty: 1.0 },
                 mcp: { config_path: '', expose_tools: true },
                 usage: { usage_history: true },
@@ -306,6 +306,27 @@
                 },
             },
             _compactionDraftTimer: null,
+            // KV Hash-Map Index live telemetry counters
+            kvIndexStats: {
+                enabled: false,
+                mode: 'fast_path',
+                active_tail_turns: 2,
+                specprefill_path_a_plus: true,
+                detached_ssd_fraction: 0.25,
+                entries_count: 0,
+                meta_bytes: 0,
+                detached_ssd_bytes: 0,
+                kv_index_hits_path_a: 0,
+                kv_index_hits_path_a_plus: 0,
+                kv_index_hits_path_b: 0,
+                kv_index_misses: 0,
+                kv_index_fallbacks_to_path_a: {},
+                kv_index_stale_invalidations: 0,
+                kv_index_cycles_blocked: 0,
+                kv_index_tokens_saved: 0,
+                avg_hydration_latency_ms: 0,
+            },
+            _kvIndexTimer: null,
             // Engines selectable for the DDGS Custom provider (ddgs 9.14.1 text registry)
             ddgsBackendList: ['brave', 'duckduckgo', 'grokipedia', 'mojeek', 'wikipedia', 'yahoo', 'yandex'],
 
@@ -912,6 +933,12 @@
                         this.fetchCompactionDraftStats();
                     }
                 }, 3000);
+                this.fetchKvIndexStats();
+                this._kvIndexTimer = setInterval(() => {
+                    if (!document.hidden && this.mainTab === 'status') {
+                        this.fetchKvIndexStats();
+                    }
+                }, 3000);
 
                 this.startUpdateCheckTimer();
                 this.pollPrefillLending();
@@ -998,6 +1025,7 @@
                 if (value === 'status') {
                     await this.loadStats();
                     this.fetchCompactionDraftStats();
+                    this.fetchKvIndexStats();
                     this.startStatsRefresh();
                     this.$nextTick(() => this.ensureDashboardGrid());
                 } else {
@@ -1612,6 +1640,10 @@
                             gdn_snapshot_storage: this.globalSettings.cache.gdn_snapshot_storage,
                             gdn_ssd_pending_max_size: this.globalSettings.cache.gdn_ssd_pending_max_size,
                             gdn_sidecar_precision: this.globalSettings.cache.gdn_sidecar_precision,
+                            kv_index_enabled: !!this.globalSettings.cache.kv_index_enabled,
+                            kv_index_mode: this.globalSettings.cache.kv_index_mode || 'fast_path',
+                            kv_index_active_tail_turns: Number(this.globalSettings.cache.kv_index_active_tail_turns) || 2,
+                            kv_index_enable_specprefill_path_a_plus: !!this.globalSettings.cache.kv_index_enable_specprefill_path_a_plus,
                             sampling_max_context_window: this.globalSettings.sampling.max_context_window,
                             sampling_max_context_window_policy: this.globalSettings.sampling.max_context_window_policy || null,
                             sampling_max_tokens: this.globalSettings.sampling.max_tokens,
@@ -1650,6 +1682,7 @@
                         await this.loadStats();
                         await this.loadModels();
                         this.fetchCompactionDraftStats();
+                        this.fetchKvIndexStats();
                         setTimeout(() => { this.saveSuccess = false; }, 5000);
                         if (this.globalDefaultsPending) {
                             this.globalDefaultsPending = false;
@@ -4835,6 +4868,28 @@
                 const n = Number(value || 0);
                 const sign = n > 0 ? '+' : '';
                 return `${sign}${n.toFixed(2)} tok/cyc`;
+            },
+
+            async fetchKvIndexStats() {
+                try {
+                    const response = await fetch('/admin/api/cache/kv-index/stats');
+                    if (!response.ok) return;
+                    const data = await response.json();
+                    this.kvIndexStats = {
+                        ...this.kvIndexStats,
+                        ...data,
+                        kv_index_fallbacks_to_path_a: {
+                            ...(data.kv_index_fallbacks_to_path_a || {}),
+                        },
+                    };
+                } catch (err) {
+                    // Keep last snapshot if endpoint is unavailable
+                }
+            },
+
+            kvIndexFallbackCount(fallbacks) {
+                if (!fallbacks || typeof fallbacks !== 'object') return 0;
+                return Object.values(fallbacks).reduce((sum, count) => sum + (Number(count) || 0), 0);
             },
 
             async fetchDragonflyStatus() {

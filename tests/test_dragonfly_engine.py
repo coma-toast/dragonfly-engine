@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import re
 import tomllib
 from pathlib import Path
@@ -14,9 +15,30 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import omlx
+from omlx import server as omlx_server
+from omlx.adapter.gemma4 import extract_gemma4_messages
 from omlx.admin.auth import require_admin
 from omlx.admin.routes import router as admin_router
 from omlx.api.openai_models import ChatCompletionRequest, CompletionRequest
+from omlx.cache.kv_hashmap_index import (
+    BridgeResolveResult,
+    DiskTextRef,
+    KVHashMapIndex,
+    KVIndexEntry,
+    StubResolver,
+)
+from omlx.cache.kv_index_runtime import (
+    KVIndexRuntime,
+    canonicalize_stateless_messages,
+    execute_kv_lookup_tool_calls,
+    expand_inline_markers,
+    get_kv_index_runtime,
+    kv_lookup_tool_schema,
+    set_kv_index_runtime,
+)
+from omlx.cache.paged_cache import compute_block_hash
+from omlx import server as omlx_server
+from omlx.engine.base import GenerationOutput
 from omlx.engine.batched import BatchedEngine
 from omlx.engine.vlm import VLMBatchedEngine
 from omlx.model_settings import ModelSettings as PerModelSettings
@@ -30,7 +52,8 @@ from omlx.patches.mlx_lm_mtp.repo_ngram import (
 from omlx.patches.mlx_lm_mtp.session_suffix import SessionSuffixOverlayManager
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
-from omlx.settings import CompactionDraftSettings, GlobalSettings
+from omlx.settings import CacheSettings, CompactionDraftSettings, GlobalSettings
+from omlx.specprefill.policy import plan_specprefill_scoring
 
 
 class _FakeTokenizer:
@@ -569,3 +592,685 @@ def test_global_settings_api_compaction_draft_and_repo_scope(tmp_path: Path):
         assert compact_resp.status_code == 200
         assert compact_resp.json()["session_id"] == "__repo__"
         assert session_mgr.get("repo-shared", expected_vk, "__repo__") is not None
+
+
+_EXPECTED_KV_INDEX_STATS_KEYS = {
+    "enabled",
+    "mode",
+    "active_tail_turns",
+    "specprefill_path_a_plus",
+    "server_tool_loop",
+    "inline_expand",
+    "detached_ssd_fraction",
+    "entries_count",
+    "meta_bytes",
+    "max_entries",
+    "max_meta_bytes",
+    "detached_ssd_bytes",
+    "kv_index_hits_path_a",
+    "kv_index_hits_path_a_plus",
+    "kv_index_hits_path_b",
+    "kv_index_misses",
+    "kv_index_fallbacks_to_path_a",
+    "kv_index_stale_invalidations",
+    "kv_index_cycles_blocked",
+    "kv_index_tokens_saved",
+    "avg_hydration_latency_ms",
+}
+
+
+class _ExpiredBridge:
+    def __init__(self, expired_keys: set[str]) -> None:
+        self._expired_keys = set(expired_keys)
+
+    def resolve(
+        self,
+        *,
+        key: str,
+        session_id: str = "",
+        project_path: str = "",
+        mode: str = "full",
+        start_line: int = 0,
+        end_line: int = 0,
+        repair_reason: str = "",
+    ) -> BridgeResolveResult:
+        if key in self._expired_keys:
+            return BridgeResolveResult(
+                found=False,
+                expired=True,
+                expired_ref=key,
+            )
+        return BridgeResolveResult(found=False)
+
+
+def _hash_messages_blocks(
+    messages: list[dict], tokenizer: _WordTokenizer, block_size: int = 16
+) -> list[bytes]:
+    tokens: list[int] = []
+    for msg in messages:
+        tokens.extend(tokenizer.encode(f"{msg['role']}: {msg['content']}\n"))
+    parent: bytes | None = None
+    hashes: list[bytes] = []
+    for start in range(0, len(tokens) - block_size + 1, block_size):
+        block_hash = compute_block_hash(
+            parent, tokens[start : start + block_size], model_name="qwen4-test"
+        )
+        hashes.append(block_hash)
+        parent = block_hash
+    return hashes
+
+
+def test_kv_index_settings_defaults_and_admin_global_settings_roundtrip(
+    tmp_path: Path,
+):
+    defaults = CacheSettings()
+    assert defaults.kv_index_enabled is False
+    assert defaults.kv_index_mode == "fast_path"
+    assert defaults.kv_index_active_tail_turns == 2
+    assert defaults.kv_index_server_tool_loop is False
+    assert defaults.kv_index_inline_expand is False
+    assert defaults.kv_index_enable_specprefill_path_a_plus is True
+    assert defaults.kv_index_detached_ssd_fraction == 0.25
+    assert defaults.kv_index_max_hydrated_tokens_per_turn == 8192
+    assert defaults.kv_index_max_lookups_per_turn == 8
+    assert defaults.kv_index_max_expansion_depth == 2
+    assert defaults.kv_index_recompute_ratio == 0.15
+    assert defaults.kv_index_stub_max_tokens == 64
+    assert defaults.kv_index_ttl_seconds == 86400
+
+    restored = CacheSettings.from_dict(defaults.to_dict())
+    assert restored == defaults
+
+    ms = PerModelSettings()
+    assert ms.kv_index_enabled is None
+    assert ms.kv_index_mode is None
+    assert ms.kv_index_active_tail_turns is None
+    assert ms.kv_index_server_tool_loop is None
+    assert ms.kv_index_inline_expand is None
+    assert ms.kv_index_enable_specprefill_path_a_plus is None
+    assert ms.kv_index_detached_ssd_fraction is None
+    assert ms.kv_index_max_hydrated_tokens_per_turn is None
+    assert ms.kv_index_max_lookups_per_turn is None
+    assert ms.kv_index_max_expansion_depth is None
+    assert ms.kv_index_recompute_ratio is None
+    assert ms.kv_index_stub_max_tokens is None
+    assert ms.kv_index_ttl_seconds is None
+
+    gs = GlobalSettings(base_path=tmp_path)
+    app = _make_admin_client()
+    with (
+        patch("omlx.admin.routes._get_global_settings", return_value=gs),
+        patch("omlx.admin.routes._get_settings_manager", return_value=None),
+        TestClient(app) as client,
+    ):
+        get_resp = client.get("/admin/api/global-settings")
+        assert get_resp.status_code == 200
+        cache_data = get_resp.json()["cache"]
+        assert cache_data["kv_index_enabled"] is False
+        assert cache_data["kv_index_mode"] == "fast_path"
+        assert cache_data["kv_index_active_tail_turns"] == 2
+        assert cache_data["kv_index_enable_specprefill_path_a_plus"] is True
+        assert cache_data["kv_index_ttl_seconds"] == 86400
+
+        bad_mode = client.post(
+            "/admin/api/global-settings",
+            json={"kv_index_mode": "invalid_mode"},
+        )
+        assert bad_mode.status_code == 400
+
+        bad_fraction = client.post(
+            "/admin/api/global-settings",
+            json={"kv_index_detached_ssd_fraction": 0.75},
+        )
+        assert bad_fraction.status_code == 400
+
+        bad_ratio = client.post(
+            "/admin/api/global-settings",
+            json={"kv_index_recompute_ratio": 1.5},
+        )
+        assert bad_ratio.status_code == 400
+
+        bad_tail = client.post(
+            "/admin/api/global-settings",
+            json={"kv_index_active_tail_turns": 0},
+        )
+        assert bad_tail.status_code == 400
+
+        post_resp = client.post(
+            "/admin/api/global-settings",
+            json={
+                "kv_index_enabled": True,
+                "kv_index_mode": "research_rerope",
+                "kv_index_active_tail_turns": 3,
+                "kv_index_server_tool_loop": True,
+                "kv_index_inline_expand": True,
+                "kv_index_enable_specprefill_path_a_plus": False,
+                "kv_index_detached_ssd_fraction": 0.4,
+                "kv_index_max_hydrated_tokens_per_turn": 4096,
+                "kv_index_max_lookups_per_turn": 4,
+                "kv_index_max_expansion_depth": 3,
+                "kv_index_recompute_ratio": 0.25,
+                "kv_index_stub_max_tokens": 48,
+                "kv_index_ttl_seconds": 3600,
+            },
+        )
+        assert post_resp.status_code == 200
+        reloaded = GlobalSettings.load(base_path=tmp_path)
+        assert reloaded.cache.kv_index_enabled is True
+        assert reloaded.cache.kv_index_mode == "research_rerope"
+        assert reloaded.cache.kv_index_active_tail_turns == 3
+        assert reloaded.cache.kv_index_server_tool_loop is True
+        assert reloaded.cache.kv_index_inline_expand is True
+        assert reloaded.cache.kv_index_enable_specprefill_path_a_plus is False
+        assert reloaded.cache.kv_index_detached_ssd_fraction == 0.4
+        assert reloaded.cache.kv_index_max_hydrated_tokens_per_turn == 4096
+        assert reloaded.cache.kv_index_max_lookups_per_turn == 4
+        assert reloaded.cache.kv_index_max_expansion_depth == 3
+        assert reloaded.cache.kv_index_recompute_ratio == 0.25
+        assert reloaded.cache.kv_index_stub_max_tokens == 48
+        assert reloaded.cache.kv_index_ttl_seconds == 3600
+
+
+def test_kv_index_tail2_canonicalizer_immutable_prefix_and_admin_api(
+    tmp_path: Path,
+):
+    tok = _WordTokenizer()
+    index = KVHashMapIndex(
+        db_path=tmp_path / "kv_index.db",
+        blob_dir=tmp_path / "blobs",
+        enabled=True,
+    )
+    bridge = _ExpiredBridge({"ctx:ctx_note_exp"})
+    resolver = StubResolver(index=index, bridge=bridge)
+    runtime = KVIndexRuntime(index=index, resolver=resolver)
+
+    def _tool_body(turn: int) -> str:
+        return " ".join(
+            f"turn_{turn}_record_{idx}_payload_alpha_beta_gamma" for idx in range(40)
+        )
+
+    messages: list[dict] = [
+        {"role": "system", "content": "You are a precise coding assistant. " * 20},
+    ]
+    for turn in range(1, 6):
+        messages.append({"role": "user", "content": f"Inspect output for turn {turn}"})
+        messages.append({"role": "assistant", "content": f"Calling tool for turn {turn}"})
+        messages.append(
+            {
+                "role": "tool",
+                "name": f"read_turn_{turn}",
+                "content": _tool_body(turn),
+            }
+        )
+    # Seed a prior ctx stub that will be evicted mid-session via evictSessionLRU.
+    messages.insert(
+        2,
+        {
+            "role": "user",
+            "content": "Context ref [kv:ctx:ctx_note_exp | design note | 200t]",
+        },
+    )
+
+    first = canonicalize_stateless_messages(
+        messages,
+        index=index,
+        active_tail_turns=2,
+        stub_max_tokens=64,
+        min_deflate_tokens=128,
+        enabled=True,
+        session_id="sess-tail2",
+        project_path="repo-tail2",
+    )
+    assert first.deflated_count == 3
+    assert first.tokens_saved > 0
+    runtime.record_deflation(first.tokens_saved)
+
+    tool_msgs = [m for m in first.messages if m["role"] == "tool"]
+    assert len(tool_msgs) == 5
+    for old_msg in tool_msgs[:3]:
+        assert old_msg["content"].startswith("[kv:sha256:")
+        assert old_msg["content"].endswith("]")
+    assert tool_msgs[3]["content"] == _tool_body(4)
+    assert tool_msgs[4]["content"] == _tool_body(5)
+
+    hashes_before = _hash_messages_blocks(first.messages, tok, block_size=16)
+
+    # Simulate mid-session evictSessionLRU expiry on a deflated chunk and ctx note.
+    index.invalidate(key=first.stub_keys[0])
+    second = canonicalize_stateless_messages(
+        messages,
+        index=index,
+        active_tail_turns=2,
+        stub_max_tokens=64,
+        min_deflate_tokens=128,
+        enabled=True,
+        session_id="sess-tail2",
+        project_path="repo-tail2",
+    )
+    hashes_after = _hash_messages_blocks(second.messages, tok, block_size=16)
+    shared_blocks = 0
+    for before, after in zip(hashes_before, hashes_after):
+        if before != after:
+            break
+        shared_blocks += 1
+    assert shared_blocks / len(hashes_before) >= 0.85
+
+    # Lazy ExpiredRef surfaces on kv_lookup without rewriting prefix blocks.
+    lookup_msgs = execute_kv_lookup_tool_calls(
+        [
+            {
+                "id": "call_exp_1",
+                "type": "function",
+                "function": {
+                    "name": "kv_lookup",
+                    "arguments": '{"keys": ["ctx:ctx_note_exp"]}',
+                },
+            }
+        ],
+        resolver=resolver,
+        session_id="sess-tail2",
+        project_path="repo-tail2",
+    )
+    assert len(lookup_msgs) == 1
+    assert lookup_msgs[0]["role"] == "tool"
+    assert '"status": "expired"' in lookup_msgs[0]["content"]
+    assert '"expired_ref": "ctx:ctx_note_exp"' in lookup_msgs[0]["content"]
+
+    # Path A+ SpecPrefill scores only uncached suffix tokens beyond cached_tokens.
+    uncached_suffix = list(range(500, 520))
+    plan = plan_specprefill_scoring(
+        remaining_tokens=uncached_suffix,
+        system_prompt_end=10,
+        cached_tokens=14,
+        requested_threshold=4,
+        requested_keep_pct=0.25,
+        default_threshold=8,
+        default_keep_pct=0.20,
+        path_a_plus=True,
+    )
+    assert plan is not None
+    assert plan.effective_system == 0
+    assert list(plan.tokens_to_score) == uncached_suffix
+    assert plan.path_a_plus is True
+    runtime.record_path_a_plus_hit()
+
+    gs = GlobalSettings(base_path=tmp_path)
+    gs.cache.kv_index_enabled = True
+    app = _make_admin_client()
+    set_kv_index_runtime(runtime)
+    try:
+        with (
+            patch("omlx.admin.routes._get_global_settings", return_value=gs),
+            patch("omlx.admin.routes._get_settings_manager", return_value=None),
+            TestClient(app) as client,
+        ):
+            stats_resp = client.get("/admin/api/cache/kv-index/stats")
+            assert stats_resp.status_code == 200
+            stats = stats_resp.json()
+            assert set(stats.keys()) == _EXPECTED_KV_INDEX_STATS_KEYS
+            assert stats["enabled"] is True
+            assert stats["entries_count"] == 3
+            assert stats["kv_index_hits_path_a_plus"] == 1
+            assert stats["kv_index_tokens_saved"] >= first.tokens_saved
+            assert isinstance(stats["kv_index_fallbacks_to_path_a"], dict)
+
+            inv_resp = client.post(
+                "/admin/api/cache/kv-index/invalidate",
+                json={"session_id": "sess-tail2"},
+            )
+            assert inv_resp.status_code == 200
+            inv = inv_resp.json()
+            assert inv["status"] == "ok"
+            assert inv["invalidated"] == 3
+            assert inv["entries_remaining"] == 0
+    finally:
+        set_kv_index_runtime(None)
+        index.close()
+
+
+def test_kv_index_disabled_passthrough_and_inline_expand(tmp_path: Path):
+    index = KVHashMapIndex(
+        db_path=tmp_path / "kv_disabled.db",
+        blob_dir=tmp_path / "blobs",
+        enabled=True,
+    )
+    resolver = StubResolver(index=index)
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "tool", "name": "t1", "content": "x" * 1000},
+        {"role": "tool", "name": "t2", "content": "y" * 1000},
+        {"role": "tool", "name": "t3", "content": "z" * 1000},
+    ]
+
+    disabled = canonicalize_stateless_messages(
+        messages,
+        index=index,
+        active_tail_turns=2,
+        enabled=False,
+    )
+    assert disabled.messages is messages
+    assert disabled.deflated_count == 0
+    assert disabled.tokens_saved == 0
+    assert index.stats()["entries"] == 0
+
+    schema = kv_lookup_tool_schema()
+    assert schema["type"] == "function"
+    assert schema["function"]["name"] == "kv_lookup"
+
+    index.put(
+        KVIndexEntry(
+            key="sha256:expand0000000001",
+            key_kind="content_chunk",
+            summary_stub="[kv:sha256:expand0000000001 | note | 10t]",
+            token_count=10,
+            disk_text_ref=DiskTextRef(kind="blob", ref_or_path=""),
+            session_id="sess-exp",
+        ),
+        raw_text="EXPANDED_VALUE",
+        path_a=True,
+    )
+    expand_msgs = [
+        {"role": "user", "content": "keep [expand:sha256:expand0000000001] raw"},
+        {"role": "user", "content": "tail [expand:sha256:expand0000000001]"},
+    ]
+    expanded = expand_inline_markers(
+        expand_msgs,
+        resolver=resolver,
+        session_id="sess-exp",
+    )
+    assert expanded[0]["content"] == "keep [expand:sha256:expand0000000001] raw"
+    assert expanded[1]["content"] == "tail EXPANDED_VALUE"
+
+    # Flattened VLM tool-result messages deflate while preserving wrapper and tail turns.
+    old_body = "payload_word " * 160
+    tail_a = "tail_alpha " * 160
+    tail_b = "tail_beta " * 160
+    flat_messages = [
+        {"role": "system", "content": "sys"},
+        {
+            "role": "user",
+            "content": f"[Tool Result (call_1)]: {old_body}",
+            "_preserve_role_boundary": True,
+        },
+        {
+            "role": "user",
+            "content": f"[Tool Result (call_2)]: {tail_a}",
+            "_preserve_role_boundary": True,
+        },
+        {
+            "role": "user",
+            "content": f"[Tool Result (call_3)]: {tail_b}",
+            "_preserve_role_boundary": True,
+        },
+    ]
+    flat_first = canonicalize_stateless_messages(
+        flat_messages,
+        index=index,
+        active_tail_turns=2,
+        min_deflate_tokens=64,
+        enabled=True,
+        session_id="sess-flat",
+    )
+    assert flat_first.deflated_count == 1
+    assert flat_first.messages[1]["content"].startswith("[Tool Result (call_1)]: [kv:sha256:")
+    assert flat_first.messages[1]["_preserve_role_boundary"] is True
+    assert flat_first.messages[2]["content"] == f"[Tool Result (call_2)]: {tail_a}"
+    assert flat_first.messages[3]["content"] == f"[Tool Result (call_3)]: {tail_b}"
+    flat_repeat = canonicalize_stateless_messages(
+        flat_first.messages,
+        index=index,
+        active_tail_turns=2,
+        min_deflate_tokens=64,
+        enabled=True,
+        session_id="sess-flat",
+    )
+    assert flat_repeat.deflated_count == 0
+    assert flat_repeat.messages[1]["content"] == flat_first.messages[1]["content"]
+    str_msgs = execute_kv_lookup_tool_calls(
+        [
+            {
+                "id": "call_str_1",
+                "type": "function",
+                "function": {
+                    "name": "kv_lookup",
+                    "arguments": '{"keys": "sha256:expand0000000001"}',
+                },
+            }
+        ],
+        resolver=resolver,
+        session_id="sess-exp",
+    )
+    assert len(str_msgs) == 1
+    assert "EXPANDED_VALUE" in str_msgs[0]["content"]
+    index.close()
+
+
+def test_kv_lookup_multihop_server_tool_loop_and_gemma4_dict_args(tmp_path: Path):
+    index = KVHashMapIndex(
+        db_path=tmp_path / "kv_multihop.db",
+        blob_dir=tmp_path / "blobs",
+        enabled=True,
+    )
+    for key, text in (
+        ("sha256:hop1000000000001", "NEXT=sha256:hop2000000000002"),
+        ("sha256:hop2000000000002", "NEXT=sha256:hop3000000000003"),
+        ("sha256:hop3000000000003", "CALIBRATION=FINAL_NEEDLE"),
+    ):
+        index.put(
+            KVIndexEntry(
+                key=key,
+                key_kind="content_chunk",
+                summary_stub=f"[kv:{key} | hop | 8t]",
+                token_count=8,
+                disk_text_ref=DiskTextRef(kind="blob", ref_or_path=""),
+                session_id="sess-mh",
+            ),
+            raw_text=text,
+            path_a=True,
+        )
+    runtime = KVIndexRuntime(index=index, resolver=StubResolver(index=index))
+    gs = GlobalSettings(base_path=tmp_path)
+    gs.auth.allow_unauthenticated_inference = True
+    gs.cache.kv_index_enabled = True
+    gs.cache.kv_index_server_tool_loop = True
+    gs.cache.kv_index_max_lookups_per_turn = 4
+
+    class _ToolTokenizer:
+        has_tool_calling = True
+        tool_call_start = None
+        tool_call_end = None
+        tool_parser = None
+        chat_template = "{% if role == 'tool' %}{{ tool_calls }}{% endif %}"
+        vocab_size = 32000
+        name_or_path = "gemma-4-test"
+
+        def encode(self, text: str, add_special_tokens: bool = False):
+            return [10] * max(1, len(text.split()))
+
+        def apply_chat_template(self, messages, tokenize=False, **_kwargs):
+            return " ".join(str(m.get("content") or "") for m in messages)
+
+    seen_messages: list[list[dict]] = []
+    seen_request_ids: list[str | None] = []
+    hop_keys = [
+        "sha256:hop1000000000001",
+        "sha256:hop2000000000002",
+        "sha256:hop3000000000003",
+    ]
+
+    class _FakeMultiHopEngine:
+        tokenizer = _ToolTokenizer()
+        model_type = "gemma4_unified"
+        supports_logprobs = False
+        is_diffusion_model = False
+        specprefill_draft_path = None
+        is_running = True
+
+        async def start(self):
+            return None
+
+        async def preflight_chat(self, _messages, **_kwargs):
+            return None
+
+        def count_tokens(self, _messages, **_kwargs):
+            return 16
+
+        def count_chat_tokens(self, *_args, **_kwargs):
+            return 16
+
+        async def chat(self, messages, **kwargs):
+            seen_messages.append([dict(m) for m in messages])
+            seen_request_ids.append(kwargs.get("_request_id"))
+            hop_idx = len(seen_messages) - 1
+            if hop_idx < len(hop_keys):
+                return GenerationOutput(
+                    text="Checking next hop" if hop_idx == 0 else "",
+                    finish_reason="tool_calls",
+                    prompt_tokens=32 + hop_idx * 8,
+                    completion_tokens=10,
+                    cached_tokens=16,
+                    tool_calls=[
+                        {
+                            "id": f"call_{hop_idx}",
+                            "name": "kv_lookup",
+                            "arguments": json.dumps({"keys": [hop_keys[hop_idx]]}),
+                        }
+                    ],
+                )
+            return GenerationOutput(
+                text="FINAL_NEEDLE",
+                finish_reason="stop",
+                prompt_tokens=64,
+                completion_tokens=4,
+                cached_tokens=48,
+            )
+
+    fake_engine = _FakeMultiHopEngine()
+    async def _noop_async():
+        return None
+
+    fake_pool = SimpleNamespace(
+        _entries={},
+        get_entry=lambda _m: None,
+        resolve_model_id=lambda m, *_a, **_kw: m,
+        preload_pinned_models=_noop_async,
+        shutdown=_noop_async,
+    )
+
+    async def _fake_get_engine(_model, lease=None, allow_embedding=False):
+        return fake_engine
+
+    prev_gs = omlx_server._server_state.global_settings
+    prev_pool = omlx_server._server_state.engine_pool
+    omlx_server._server_state.global_settings = gs
+    omlx_server._server_state.engine_pool = fake_pool
+    set_kv_index_runtime(runtime)
+    try:
+        with (
+            patch.object(omlx_server, "get_engine_for_model", _fake_get_engine),
+            patch.object(omlx_server, "validate_context_window", lambda *_a, **_kw: None),
+            TestClient(omlx_server.app) as client,
+        ):
+            resp = client.post(
+                "/v1/chat/completions",
+                headers={"X-oMLX-Session-Id": "sess-mh"},
+                json={
+                    "model": "gemma-4-12B-it-oQ4e-mtp",
+                    "messages": [{"role": "user", "content": "Follow hop chain"}],
+                    "max_tokens": 64,
+                    "stream": False,
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            assert body["choices"][0]["message"]["content"] == "FINAL_NEEDLE"
+            assert len(seen_messages) == 4
+            assert len(seen_request_ids) == 4
+            assert all(isinstance(rid, str) and rid for rid in seen_request_ids)
+            assert len(set(seen_request_ids)) == 4
+            for hop_num in range(1, 4):
+                assistant_msg = seen_messages[hop_num][-2]
+                assert assistant_msg["role"] == "assistant"
+                assert assistant_msg["content"] == ""
+                args = assistant_msg["tool_calls"][0]["function"]["arguments"]
+                assert isinstance(args, dict)
+                assert args == {"keys": [hop_keys[hop_num - 1]]}
+    finally:
+        omlx_server._server_state.global_settings = prev_gs
+        omlx_server._server_state.engine_pool = prev_pool
+        set_kv_index_runtime(None)
+        index.close()
+
+
+def test_gemma4_tool_responses_deflation_and_runtime_base_path(tmp_path: Path):
+    raw_messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Read file 1"},
+        {"role": "assistant", "content": "Checking file 1"},
+        {"role": "tool", "name": "read_mod_1", "content": "alpha_body " * 160},
+        {"role": "user", "content": "Read file 2"},
+        {"role": "assistant", "content": "Checking file 2"},
+        {"role": "tool", "name": "read_mod_2", "content": "beta_body " * 160},
+        {"role": "user", "content": "Read file 3"},
+        {"role": "assistant", "content": "Checking file 3"},
+        {"role": "tool", "name": "read_mod_3", "content": "gamma_body " * 160},
+        {"role": "user", "content": "Read file 4"},
+        {"role": "assistant", "content": "Checking file 4"},
+        {"role": "tool", "name": "read_mod_4", "content": "delta_body " * 160},
+    ]
+    gemma_messages = extract_gemma4_messages(
+        raw_messages, consolidate_system_messages=False
+    )
+    extracted_names = [
+        item["name"]
+        for msg in gemma_messages
+        for item in (msg.get("tool_responses") or [])
+    ]
+    assert extracted_names == ["read_mod_1", "read_mod_2", "read_mod_3", "read_mod_4"]
+
+    set_kv_index_runtime(None)
+    try:
+        runtime = get_kv_index_runtime(base_path=tmp_path)
+        first = canonicalize_stateless_messages(
+            gemma_messages,
+            index=runtime.index,
+            active_tail_turns=2,
+            min_deflate_tokens=64,
+            enabled=True,
+            session_id="sess-gemma4",
+        )
+        assert first.deflated_count == 2
+        assert first.tokens_saved > 0
+        expected_db = tmp_path / "cache" / "kv_index.db"
+        assert expected_db.exists()
+
+        responses = [
+            item["response"]
+            for msg in first.messages
+            for item in (msg.get("tool_responses") or [])
+        ]
+        assert responses[0].startswith("[kv:sha256:")
+        assert "read_mod_1" in responses[0]
+        assert responses[1].startswith("[kv:sha256:")
+        assert "read_mod_2" in responses[1]
+        assert responses[2] == ("gamma_body " * 160).strip()
+        assert responses[3] == ("delta_body " * 160).strip()
+
+        repeat = canonicalize_stateless_messages(
+            first.messages,
+            index=runtime.index,
+            active_tail_turns=2,
+            min_deflate_tokens=64,
+            enabled=True,
+            session_id="sess-gemma4",
+        )
+        assert repeat.deflated_count == 0
+        repeat_responses = [
+            item["response"]
+            for msg in repeat.messages
+            for item in (msg.get("tool_responses") or [])
+        ]
+        assert repeat_responses == responses
+        runtime.index.close()
+    finally:
+        set_kv_index_runtime(None)

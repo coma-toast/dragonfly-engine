@@ -723,6 +723,21 @@ class ModelSettings:
     compaction_draft_enabled: Optional[bool] = None
     compaction_draft_tier2_enabled: Optional[bool] = None
 
+    # Optional per-model overrides for KV HashMap Index.
+    kv_index_enabled: Optional[bool] = None
+    kv_index_mode: Optional[str] = None
+    kv_index_active_tail_turns: Optional[int] = None
+    kv_index_server_tool_loop: Optional[bool] = None
+    kv_index_inline_expand: Optional[bool] = None
+    kv_index_enable_specprefill_path_a_plus: Optional[bool] = None
+    kv_index_detached_ssd_fraction: Optional[float] = None
+    kv_index_max_hydrated_tokens_per_turn: Optional[int] = None
+    kv_index_max_lookups_per_turn: Optional[int] = None
+    kv_index_max_expansion_depth: Optional[int] = None
+    kv_index_recompute_ratio: Optional[float] = None
+    kv_index_stub_max_tokens: Optional[int] = None
+    kv_index_ttl_seconds: Optional[int] = None
+
     # Metadata
     display_name: Optional[str] = None
     description: Optional[str] = None

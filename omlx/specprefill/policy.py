@@ -15,6 +15,7 @@ class SpecPrefillScoringPlan:
     effective_system: int
     keep_pct: float
     n_to_score: int
+    path_a_plus: bool = False
 
 
 def plan_specprefill_scoring(
@@ -26,6 +27,7 @@ def plan_specprefill_scoring(
     requested_keep_pct: float | None,
     default_threshold: int,
     default_keep_pct: float,
+    path_a_plus: bool = False,
 ) -> SpecPrefillScoringPlan | None:
     """Return scoring inputs when both admission checks accept the request."""
     threshold = requested_threshold or default_threshold
@@ -51,4 +53,5 @@ def plan_specprefill_scoring(
         effective_system=effective_system,
         keep_pct=keep_pct,
         n_to_score=n_to_score,
+        path_a_plus=bool(path_a_plus and cached_tokens > 0),
     )

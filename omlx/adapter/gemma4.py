@@ -152,13 +152,16 @@ def extract_gemma4_messages(
                     content, max_tool_result_tokens, tokenizer
                 )
             response = _try_parse_json(content)
-            # Fallback name: use tool_call_id
+            # Fallback name: prefer message name over tool_call_id
             processed.append(
                 {
                     "role": "assistant",
                     "content": "",
                     "tool_responses": [
-                        {"name": tool_call_id or "unknown", "response": response}
+                        {
+                            "name": msg.get("name") or tool_call_id or "unknown",
+                            "response": response,
+                        }
                     ],
                     _PRESERVE_BOUNDARY_KEY: True,
                 }
@@ -243,7 +246,7 @@ def extract_gemma4_messages(
                         tr_content, max_tool_result_tokens, tokenizer
                     )
                 response = _try_parse_json(tr_content)
-                name = tc_id_to_name.get(tc_id) or tc_id or "unknown"
+                name = tc_id_to_name.get(tc_id) or tr.get("name") or tc_id or "unknown"
                 tool_responses.append({"name": name, "response": response})
                 i += 1
 

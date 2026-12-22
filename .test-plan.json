@@ -1,0 +1,7 @@
+{
+  "run": ".venv/bin/python -m omlx.cli serve --port ${PORT:-8000}",
+  "url": "http://127.0.0.1:{port}",
+  "ready_path": "/",
+  "plan_dir": "plans",
+  "changelog": {"scope": "last 14 days"}
+}

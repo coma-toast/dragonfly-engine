@@ -160,6 +160,47 @@
                         </div>
                     </div>
 
+                    <!-- KV Hash-Map Index live status strip -->
+                    <div id="kv-index-status"
+                         x-show="kvIndexStats.enabled || globalSettings.cache?.kv_index_enabled || (kvIndexStats.entries_count || 0) > 0"
+                         x-cloak
+                         class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
+                        <div class="flex flex-wrap items-center justify-between gap-2 px-6 py-3 bg-neutral-100 border-b border-neutral-200">
+                            <div class="flex items-center gap-2.5 min-w-0">
+                                <i data-lucide="hash" class="w-4 h-4 text-neutral-500 shrink-0"></i>
+                                <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('status.kv_index.title') }}</span>
+                                <span class="badge bg-amber-50 text-amber-700 border-amber-200">{{ t('settings.kv_index.experimental_badge') }}</span>
+                                <span class="badge bg-neutral-200 text-neutral-700 border-neutral-300"
+                                      x-text="kvIndexStats.mode || globalSettings.cache?.kv_index_mode || 'fast_path'"></span>
+                            </div>
+                            <span class="badge"
+                                  :class="kvIndexStats.specprefill_path_a_plus ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-neutral-200 text-neutral-600 border-neutral-300'"
+                                  x-text="kvIndexStats.specprefill_path_a_plus ? window.t('status.kv_index.path_a_plus_on') : window.t('status.kv_index.path_a_plus_off')"></span>
+                        </div>
+                        <div class="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-neutral-100">
+                            <div class="px-5 py-3.5">
+                                <p class="text-xs text-neutral-400 mb-0.5">{{ t('status.kv_index.path_a_hits') }}</p>
+                                <p class="text-lg font-bold text-neutral-900 tabular-nums"
+                                   x-text="formatNumber(kvIndexStats.kv_index_hits_path_a || 0)"></p>
+                            </div>
+                            <div class="px-5 py-3.5">
+                                <p class="text-xs text-neutral-400 mb-0.5">{{ t('status.kv_index.path_a_plus_hits') }}</p>
+                                <p class="text-lg font-bold text-neutral-900 tabular-nums"
+                                   x-text="formatNumber(kvIndexStats.kv_index_hits_path_a_plus || 0)"></p>
+                            </div>
+                            <div class="px-5 py-3.5">
+                                <p class="text-xs text-neutral-400 mb-0.5">{{ t('status.kv_index.path_b_hits') }}</p>
+                                <p class="text-lg font-bold text-neutral-900 tabular-nums"
+                                   x-text="formatNumber(kvIndexStats.kv_index_hits_path_b || 0)"></p>
+                            </div>
+                            <div class="px-5 py-3.5">
+                                <p class="text-xs text-neutral-400 mb-0.5">{{ t('status.kv_index.fallbacks_to_path_a') }}</p>
+                                <p class="text-lg font-bold text-neutral-900 tabular-nums"
+                                   x-text="formatNumber(kvIndexFallbackCount(kvIndexStats.kv_index_fallbacks_to_path_a))"></p>
+                            </div>
+                        </div>
+                    </div>
+
                     <!-- Layout toolbar (edit mode). The entry button lives in the navbar. -->
                     <div x-show="dashEditing" x-cloak class="flex flex-wrap items-center justify-end gap-2 mb-4">
                         <template x-if="dashEditing">
