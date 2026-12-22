@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import subprocess
 import sys
 from pathlib import Path
 
@@ -167,8 +168,8 @@ class _FixtureTransformerModel(nn.Module):
         self.norm = nn.RMSNorm(hidden_size)
         self.lm_head = nn.Linear(hidden_size, vocab_size, bias=False)
         self.set_dtype(dtype)
-        # Scale residual output projections to mimic residual-stream stability.
-        scale = 1.0 / math.sqrt(2.0 * num_layers)
+        # Scale residual output projections to keep per-layer perturbation realistic.
+        scale = 1.0 / (2.0 * math.sqrt(num_layers))
         for layer in self.layers:
             layer.self_attn.o_proj.weight = (
                 layer.self_attn.o_proj.weight * scale
@@ -253,9 +254,22 @@ def test_extract_layer_rope_specs_avoids_kv_roll() -> None:
         assert spec.scale == 1.0
         assert spec.freqs is None
     assert specs[2].mrope_channels == (16, 24, 24)
-    assert all("kv_roll" not in mod_name for mod_name in sys.modules)
     source = Path("omlx/cache/kv_hashmap_rerope.py").read_text(encoding="utf-8")
     assert "kv_roll" not in source
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, omlx.cache.kv_hashmap_rerope; "
+                "assert all('kv_roll' not in m for m in sys.modules)"
+            ),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert probe.returncode == 0, probe.stderr
 
 
 @pytest.mark.parametrize("traditional", [False, True])
@@ -482,7 +496,17 @@ def test_step9_end_to_end_detached_chunk_hydration_and_repair(
     path_b_logits = model(mx.array([query_token]), path_b_caches)[:, -1, :]
     mx.eval(path_b_logits)
 
-    # (c) Naive unrepaired pos=0 splicing without sink stripping or repair.
+    # (c) Pure re-RoPE without HKVD or LegoLink repair.
+    rerope_only_caches = _clone_caches(prefix_caches)
+    for idx, (k_pre, v_cached) in enumerate(loaded_pairs):
+        k_rot = apply_layer_rope(k_pre, specs[idx], offset=prefix_len).astype(
+            v_cached.dtype
+        )
+        rerope_only_caches[idx].update_and_fetch(k_rot, v_cached)
+    rerope_only_logits = model(mx.array([query_token]), rerope_only_caches)[:, -1, :]
+    mx.eval(rerope_only_logits)
+
+    # (d) Naive unrepaired pos=0 splicing without sink stripping or repair.
     naive_caches = _clone_caches(prefix_caches)
     chunk_only_caches = _make_caches(4)
     _ = model(mx.array([chunk_tokens]), chunk_only_caches)
@@ -495,15 +519,25 @@ def test_step9_end_to_end_detached_chunk_hydration_and_repair(
     cos_path_b = _kv_cosine_similarity(
         exact_caches, path_b_caches, prefix_len, prefix_len + chunk_len
     )
+    cos_rerope_only = _kv_cosine_similarity(
+        exact_caches, rerope_only_caches, prefix_len, prefix_len + chunk_len
+    )
     cos_naive = _kv_cosine_similarity(
         exact_caches, naive_caches, prefix_len, prefix_len + chunk_len
     )
     kl_path_b = _kl_divergence(exact_logits, path_b_logits)
+    kl_rerope_only = _kl_divergence(exact_logits, rerope_only_logits)
     kl_naive = _kl_divergence(exact_logits, naive_logits)
 
     assert cos_path_b >= 0.98, f"{dtype}: cos_path_b={cos_path_b:.6f} cos_naive={cos_naive:.6f}"
+    assert cos_path_b > cos_rerope_only, (
+        f"{dtype}: cos_path_b={cos_path_b:.6f} <= cos_rerope_only={cos_rerope_only:.6f}"
+    )
     assert cos_path_b > cos_naive, f"{dtype}: cos_path_b={cos_path_b:.6f} <= cos_naive={cos_naive:.6f}"
     assert kl_path_b < 0.05, f"{dtype}: kl_path_b={kl_path_b:.6f} kl_naive={kl_naive:.6f}"
+    assert kl_path_b < kl_rerope_only, (
+        f"{dtype}: kl_path_b={kl_path_b:.6f} >= kl_rerope_only={kl_rerope_only:.6f}"
+    )
     assert kl_path_b < kl_naive, f"{dtype}: kl_path_b={kl_path_b:.6f} >= kl_naive={kl_naive:.6f}"
 
     stats = runtime.stats(None)

@@ -622,6 +622,16 @@ class KVIndexRuntime:
         with self._lock:
             self._kv_index_hits_path_a_plus += 1
 
+    def record_path_b_hit(self) -> None:
+        """Increment the Path B detached chunk hit counter."""
+        with self._lock:
+            self._kv_index_hits_path_b += 1
+
+    def set_detached_ssd_bytes(self, nbytes: int) -> None:
+        """Update the tracked detached_chunk_v1 SSD byte footprint."""
+        with self._lock:
+            self._detached_ssd_bytes = max(0, int(nbytes))
+
     def stats(
         self,
         settings: CacheSettings | None,
