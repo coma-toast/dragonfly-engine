@@ -1026,6 +1026,22 @@ def test_kv_index_disabled_passthrough_and_inline_expand(tmp_path: Path):
     )
     assert flat_repeat.deflated_count == 0
     assert flat_repeat.messages[1]["content"] == flat_first.messages[1]["content"]
+    str_msgs = execute_kv_lookup_tool_calls(
+        [
+            {
+                "id": "call_str_1",
+                "type": "function",
+                "function": {
+                    "name": "kv_lookup",
+                    "arguments": '{"keys": "sha256:expand0000000001"}',
+                },
+            }
+        ],
+        resolver=resolver,
+        session_id="sess-exp",
+    )
+    assert len(str_msgs) == 1
+    assert "EXPANDED_VALUE" in str_msgs[0]["content"]
     index.close()
 
 

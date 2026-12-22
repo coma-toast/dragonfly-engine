@@ -486,6 +486,25 @@ def execute_kv_lookup_tool_calls(
             raw_keys = parsed.get("keys")
             if isinstance(raw_keys, list):
                 keys = [str(k) for k in raw_keys if isinstance(k, str) and k]
+            elif isinstance(raw_keys, str) and raw_keys.strip():
+                stripped_keys = raw_keys.strip()
+                if stripped_keys.startswith("["):
+                    try:
+                        inner = json.loads(stripped_keys)
+                    except ValueError:
+                        inner = None
+                    if isinstance(inner, list):
+                        keys = [
+                            str(k).strip()
+                            for k in inner
+                            if isinstance(k, str) and k.strip()
+                        ]
+                if not keys:
+                    keys = [
+                        part.strip()
+                        for part in re.split(r"[\s,]+", stripped_keys)
+                        if part.strip()
+                    ]
             raw_reason = parsed.get("repair_reason")
             if isinstance(raw_reason, str):
                 repair_reason = raw_reason
