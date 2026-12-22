@@ -627,6 +627,14 @@ class KVIndexRuntime:
         with self._lock:
             self._kv_index_hits_path_b += 1
 
+    def record_fallback_to_path_a(self, reason: str) -> None:
+        """Increment the Path A fallback counter for the given reason."""
+        key = str(reason or "unknown")
+        with self._lock:
+            self._kv_index_fallbacks_to_path_a[key] = (
+                self._kv_index_fallbacks_to_path_a.get(key, 0) + 1
+            )
+
     def set_detached_ssd_bytes(self, nbytes: int) -> None:
         """Update the tracked detached_chunk_v1 SSD byte footprint."""
         with self._lock:

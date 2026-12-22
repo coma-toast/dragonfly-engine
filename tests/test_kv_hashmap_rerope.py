@@ -771,6 +771,57 @@ def test_path_b_eligibility_non_sliceable_qwen4_arrays_qsa_and_bounds(
         )
         assert missing_elig.eligible is False
         assert missing_elig.reason == "detached_chunk_missing"
+
+        present_id = "sink_prefix_v1_present"
+        store.save(
+            present_id,
+            [
+                (
+                    mx.ones((1, 2, 16, 64), dtype=mx.bfloat16),
+                    mx.ones((1, 2, 16, 64), dtype=mx.bfloat16),
+                )
+            ],
+        )
+        ok_elig = check_path_b_eligibility(
+            cache_config=sliceable_cfg,
+            expected_signature=sig,
+            stored_signature=sig,
+            pos_new=100,
+            chunk_len=16,
+            max_position_embeddings=4096,
+            store=store,
+            chunk_id=present_id,
+        )
+        assert ok_elig.eligible is True
+        assert ok_elig.reason == "ok"
+
+        hydrated_calls = 0
+
+        def _hydrate() -> object:
+            nonlocal hydrated_calls
+            hydrated_calls += 1
+            runtime.record_path_b_hit()
+            return {"ok": True}
+
+        ok_res = resolve_with_path_b_or_fallback(
+            [key],
+            runtime=runtime,
+            session_id="sess-fb",
+            cache_config=sliceable_cfg,
+            expected_signature=sig,
+            stored_signature=sig,
+            pos_new=100,
+            chunk_len=16,
+            max_position_embeddings=4096,
+            store=store,
+            chunk_id=present_id,
+            hydrate_fn=_hydrate,
+        )
+        assert hydrated_calls == 1
+        assert ok_res.used_path == "path_b"
+        assert ok_res.fallback_reason is None
+        assert ok_res.hydrate_result == {"ok": True}
+        assert runtime.stats(None)["kv_index_hits_path_b"] == 1
     finally:
         runtime.index.close()
 

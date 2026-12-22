@@ -50,7 +50,7 @@ import os
 import shutil
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -223,7 +223,10 @@ from .api.utils import (
     cache_reasoning_output,
     uses_native_reasoning_content,
 )
+from .cache.hybrid_cache import ModelCacheConfig
+from .cache.kv_hashmap_rerope import check_path_b_eligibility
 from .cache.kv_index_runtime import (
+    KVIndexRuntime,
     ResolvedKVIndexSettings,
     append_kv_lookup_tool,
     canonicalize_stateless_messages,
@@ -2304,6 +2307,54 @@ def _resolve_kv_index_settings(model_id: str | None) -> ResolvedKVIndexSettings:
     return resolve_kv_index_settings(cache_settings, ms)
 
 
+def _resolve_engine_cache_config(
+    engine: object | None, resolved_model: str | None
+) -> ModelCacheConfig | None:
+    if engine is None:
+        return None
+    cfg = getattr(engine, "cache_config", None)
+    if isinstance(cfg, ModelCacheConfig):
+        return cfg
+    model = getattr(engine, "model", None)
+    if model is None:
+        inner = getattr(engine, "_engine", None)
+        sched_engine = getattr(inner, "engine", None) if inner is not None else None
+        scheduler = (
+            getattr(sched_engine, "scheduler", None)
+            if sched_engine is not None
+            else None
+        )
+        if scheduler is not None:
+            sched_cfg = getattr(scheduler, "model_cache_config", None)
+            if isinstance(sched_cfg, ModelCacheConfig):
+                return sched_cfg
+            model = getattr(scheduler, "model", None)
+    make_cache = getattr(model, "make_cache", None) if model is not None else None
+    if callable(make_cache):
+        caches = make_cache()
+        if isinstance(caches, Sequence) and not isinstance(caches, (str, bytes)):
+            return ModelCacheConfig.from_cache_list(
+                list(caches), model_name=resolved_model or ""
+            )
+    return None
+
+
+def _record_path_b_fallback_if_ineligible(
+    runtime: KVIndexRuntime,
+    kv_cfg: ResolvedKVIndexSettings | None,
+    engine: object | None,
+    resolved_model: str | None,
+) -> None:
+    if kv_cfg is None or kv_cfg.mode != "research_rerope":
+        return
+    cache_config = _resolve_engine_cache_config(engine, resolved_model)
+    if cache_config is None:
+        return
+    elig = check_path_b_eligibility(cache_config=cache_config)
+    if not elig.eligible:
+        runtime.record_fallback_to_path_a(elig.reason)
+
+
 def _apply_kv_index_preprocess(
     messages: list[dict],
     kv_cfg: ResolvedKVIndexSettings,
@@ -2311,6 +2362,7 @@ def _apply_kv_index_preprocess(
     resolved_model: str | None,
     project_path: str,
     session_id: str,
+    engine: object | None = None,
 ) -> list[dict]:
     if not kv_cfg.enabled:
         return messages
@@ -2330,13 +2382,18 @@ def _apply_kv_index_preprocess(
     runtime.record_deflation(canon.tokens_saved)
     updated = canon.messages
     if kv_cfg.inline_expand:
-        updated = expand_inline_markers(
+        expanded = expand_inline_markers(
             updated,
             resolver=runtime.resolver,
             session_id=session_id,
             project_path=project_path,
             model_id=resolved_model or "",
         )
+        if expanded is not updated:
+            _record_path_b_fallback_if_ineligible(
+                runtime, kv_cfg, engine, resolved_model
+            )
+        updated = expanded
     return updated
 
 
@@ -2349,9 +2406,12 @@ def _build_kv_lookup_followup(
     resolved_model: str | None,
     project_path: str,
     session_id: str,
+    kv_cfg: ResolvedKVIndexSettings | None = None,
+    engine: object | None = None,
 ) -> tuple[list[dict], dict]:
     gs = _server_state.global_settings
     runtime = get_kv_index_runtime(base_path=gs.base_path if gs is not None else None)
+    _record_path_b_fallback_if_ineligible(runtime, kv_cfg, engine, resolved_model)
     lookup_msgs = execute_kv_lookup_tool_calls(
         tool_calls,
         resolver=runtime.resolver,
@@ -5489,6 +5549,7 @@ async def create_chat_completion(
             resolved_model=resolved_model,
             project_path=kv_project_path,
             session_id=kv_session_id,
+            engine=engine,
         )
 
         # Compile grammar for structured output (logit-level enforcement).
@@ -5893,6 +5954,8 @@ async def create_chat_completion(
                         resolved_model=resolved_model,
                         project_path=kv_project_path,
                         session_id=kv_session_id,
+                        kv_cfg=kv_cfg,
+                        engine=engine,
                     )
                     continue
                 break
@@ -9302,6 +9365,7 @@ async def create_response(
             resolved_model=resolved_model,
             project_path=kv_project_path,
             session_id=kv_session_id,
+            engine=engine,
         )
 
         tools_disabled = request.tool_choice == "none" or (
@@ -9677,6 +9741,8 @@ async def create_response(
                         resolved_model=resolved_model,
                         project_path=kv_project_path,
                         session_id=kv_session_id,
+                        kv_cfg=kv_cfg,
+                        engine=engine,
                     )
                     continue
                 break

@@ -10,15 +10,22 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import mlx.core as mx
 from mlx_lm.models.cache import KVCache
 
+from .hybrid_cache import ModelCacheConfig
+from .kv_hashmap_index import ResolveBatchResult
 from .kv_index_runtime import KVIndexRuntime
-from .paged_ssd_cache import _yarn_revision
+from .paged_ssd_cache import (
+    _PACKED_CACHE_TYPES,
+    _cache_compat_signature,
+    _yarn_revision,
+)
+from .type_handlers import Qwen4QSAKVCacheHandler, _deserialize_qsa_positions
 
 PAYLOAD_LAYOUT_DETACHED_V1 = "detached_chunk_v1"
 SINK_PREFIX_V1_ID = "sink_prefix_v1"
@@ -97,6 +104,26 @@ class HydrateResult:
     recomputed_count: int
     recompute_ratio_actual: float
     delta_stats: dict[str, float]
+
+
+@dataclass(frozen=True, slots=True)
+class PathBEligibilityResult:
+    """Eligibility verdict for Path B detached_chunk_v1 hydration."""
+
+    eligible: bool
+    reason: str
+    fallback_mode: str = "path_a"
+
+
+@dataclass(frozen=True, slots=True)
+class PathBResolveResult:
+    """Result of attempting Path B hydration or falling back to Path A/A+."""
+
+    used_path: str
+    fallback_reason: str | None
+    eligibility: PathBEligibilityResult
+    text_batch: ResolveBatchResult | None = None
+    hydrate_result: HydrateResult | None = None
 
 
 @dataclass(slots=True)
@@ -486,6 +513,10 @@ class DetachedChunkStore:
             if entry is None:
                 return False
             return (self._base_dir / entry.filename).is_file()
+
+    def has(self, chunk_id: str) -> bool:
+        """Return True if chunk_id exists on disk in this store."""
+        return self.contains(chunk_id)
 
     def save(
         self,
@@ -884,4 +915,194 @@ def hydrate_detached_chunk_and_repair(
             "mean": sum(delta_vals) / len(delta_vals),
             "selected_mean": selected_mean,
         },
+    )
+
+
+def check_path_b_eligibility(
+    *,
+    cache_config: ModelCacheConfig | None = None,
+    layer_cache_types: Sequence[str] | None = None,
+    expected_signature: str | None = None,
+    stored_signature: str | None = None,
+    block_size: int = 0,
+    pos_new: int = 0,
+    chunk_len: int = 0,
+    max_position_embeddings: int | None = None,
+    expected_yarn_revision: str | None = None,
+    stored_yarn_revision: str | None = None,
+    store: DetachedChunkStore | None = None,
+    chunk_id: str | None = None,
+) -> PathBEligibilityResult:
+    """Check whether Path B detached_chunk_v1 hydration is safe and eligible."""
+    effective_cfg = cache_config
+    if effective_cfg is None and layer_cache_types is not None:
+        effective_cfg = ModelCacheConfig.from_type_list(list(layer_cache_types))
+
+    if effective_cfg is not None and not effective_cfg.supports_full_block_slicing():
+        return PathBEligibilityResult(
+            eligible=False,
+            reason="non_sliceable_hybrid_cache",
+        )
+
+    type_names: list[str] = []
+    if effective_cfg is not None:
+        type_names.extend(cfg.class_name for cfg in effective_cfg.layer_configs)
+    if layer_cache_types is not None:
+        type_names.extend(str(name) for name in layer_cache_types)
+    if any(name in _PACKED_CACHE_TYPES for name in type_names):
+        return PathBEligibilityResult(
+            eligible=False,
+            reason="packed_kv_cache",
+        )
+
+    resolved_expected_sig = expected_signature
+    if (
+        resolved_expected_sig is None
+        and stored_signature is not None
+        and effective_cfg is not None
+    ):
+        resolved_expected_sig = _cache_compat_signature(
+            model_name=effective_cfg.model_name,
+            num_layers=effective_cfg.num_layers,
+            block_size=block_size,
+            layer_cache_types=effective_cfg.get_type_names(),
+            payload_layout=PAYLOAD_LAYOUT_DETACHED_V1,
+        )
+    if (
+        resolved_expected_sig is not None
+        and stored_signature is not None
+        and resolved_expected_sig != stored_signature
+    ):
+        return PathBEligibilityResult(
+            eligible=False,
+            reason="signature_mismatch",
+        )
+
+    if (
+        expected_yarn_revision is not None or stored_yarn_revision is not None
+    ) and expected_yarn_revision != stored_yarn_revision:
+        return PathBEligibilityResult(
+            eligible=False,
+            reason="yarn_mismatch",
+        )
+
+    if (
+        max_position_embeddings is not None
+        and max_position_embeddings > 0
+        and (
+            pos_new < 0
+            or chunk_len < 0
+            or pos_new + chunk_len > max_position_embeddings
+        )
+    ):
+        return PathBEligibilityResult(
+            eligible=False,
+            reason="position_out_of_bounds",
+        )
+
+    if store is not None and chunk_id is not None and not store.has(chunk_id):
+        return PathBEligibilityResult(
+            eligible=False,
+            reason="detached_chunk_missing",
+        )
+
+    return PathBEligibilityResult(eligible=True, reason="ok")
+
+
+def rerope_qsa_cache_state(
+    cache_obj: object,
+    spec: LayerRoPESpec,
+    *,
+    orig_offset: int,
+    new_offset: int,
+) -> tuple[object, ...]:
+    """Re-RoPE QSA keys from orig_offset to new_offset while keeping index_keys raw."""
+    handler = Qwen4QSAKVCacheHandler()
+    elements = handler.serialize_state(cache_obj)
+    seq_len = Qwen4QSAKVCacheHandler._validate_serialized_state(elements)
+    if seq_len == 0:
+        cache_obj._invalidate_pooled_indexer()
+        return tuple(cache_obj.state)
+
+    keys, values, index_keys, serialized_pos_ids = elements
+    k_pre = invert_layer_rope(
+        keys, spec, orig_offset=orig_offset, out_dtype=keys.dtype
+    )
+    k_new = apply_layer_rope(k_pre, spec, offset=new_offset).astype(keys.dtype)
+    delta = int(new_offset) - int(orig_offset)
+    shifted_pos_ids = serialized_pos_ids + delta
+    updated_elements = (k_new, values, index_keys, shifted_pos_ids)
+    Qwen4QSAKVCacheHandler._validate_serialized_state(updated_elements)
+    mx.eval(k_new, shifted_pos_ids)
+
+    cache_obj.state = (
+        k_new,
+        values,
+        index_keys,
+        _deserialize_qsa_positions(shifted_pos_ids),
+    )
+    cache_obj._invalidate_pooled_indexer()
+    return tuple(cache_obj.state)
+
+
+def resolve_with_path_b_or_fallback(
+    keys: Sequence[str],
+    *,
+    runtime: KVIndexRuntime,
+    session_id: str = "",
+    project_path: str = "",
+    model_id: str = "",
+    cache_config: ModelCacheConfig | None = None,
+    layer_cache_types: Sequence[str] | None = None,
+    expected_signature: str | None = None,
+    stored_signature: str | None = None,
+    block_size: int = 0,
+    pos_new: int = 0,
+    chunk_len: int = 0,
+    max_position_embeddings: int | None = None,
+    expected_yarn_revision: str | None = None,
+    stored_yarn_revision: str | None = None,
+    store: DetachedChunkStore | None = None,
+    chunk_id: str | None = None,
+    hydrate_fn: Callable[[], HydrateResult] | None = None,
+) -> PathBResolveResult:
+    """Resolve via Path B when eligible, otherwise record fallback and resolve Path A/A+."""
+    elig = check_path_b_eligibility(
+        cache_config=cache_config,
+        layer_cache_types=layer_cache_types,
+        expected_signature=expected_signature,
+        stored_signature=stored_signature,
+        block_size=block_size,
+        pos_new=pos_new,
+        chunk_len=chunk_len,
+        max_position_embeddings=max_position_embeddings,
+        expected_yarn_revision=expected_yarn_revision,
+        stored_yarn_revision=stored_yarn_revision,
+        store=store,
+        chunk_id=chunk_id,
+    )
+    if not elig.eligible:
+        runtime.record_fallback_to_path_a(elig.reason)
+        text_batch = runtime.resolver.resolve(
+            list(keys),
+            session_id=session_id,
+            project_path=project_path,
+            model_id=model_id,
+            layer_cache_signature=expected_signature or "",
+        )
+        return PathBResolveResult(
+            used_path="path_a",
+            fallback_reason=elig.reason,
+            eligibility=elig,
+            text_batch=text_batch,
+            hydrate_result=None,
+        )
+
+    hydrated = hydrate_fn() if hydrate_fn is not None else None
+    return PathBResolveResult(
+        used_path="path_b",
+        fallback_reason=None,
+        eligibility=elig,
+        text_batch=None,
+        hydrate_result=hydrated,
     )
