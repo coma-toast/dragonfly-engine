@@ -134,16 +134,36 @@ class _StoreEntry:
 
 
 def _get_backbone(model: object) -> tuple[object, list[object]]:
-    candidates = [model]
+    candidates: list[object] = [model]
     inner_model = getattr(model, "model", None)
     if inner_model is not None:
         candidates.append(inner_model)
-    lang_model = getattr(model, "language_model", None)
-    if lang_model is not None:
-        lang_inner = getattr(lang_model, "model", None)
-        if lang_inner is not None:
-            candidates.append(lang_inner)
-        candidates.append(lang_model)
+    for lang_attr in ("language_model", "_language_model"):
+        lang_model = getattr(model, lang_attr, None)
+        if lang_model is not None:
+            lang_inner = getattr(lang_model, "model", None)
+            if lang_inner is not None:
+                candidates.append(lang_inner)
+            candidates.append(lang_model)
+    vlm_model = getattr(model, "_vlm_model", None)
+    if vlm_model is not None:
+        vlm_lang = getattr(vlm_model, "language_model", None)
+        if vlm_lang is not None:
+            vlm_inner = getattr(vlm_lang, "model", None)
+            if vlm_inner is not None:
+                candidates.append(vlm_inner)
+            candidates.append(vlm_lang)
+        candidates.append(vlm_model)
+
+    for candidate in candidates:
+        layers = getattr(candidate, "layers", None)
+        embed_tokens = getattr(candidate, "embed_tokens", None)
+        if (
+            callable(embed_tokens)
+            and isinstance(layers, Sequence)
+            and len(layers) > 0
+        ):
+            return embed_tokens, list(layers)
     for candidate in candidates:
         layers = getattr(candidate, "layers", None)
         embed_tokens = getattr(candidate, "embed_tokens", None)

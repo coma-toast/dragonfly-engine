@@ -910,10 +910,19 @@ def _make_admin_test_app() -> FastAPI:
     return app
 
 
-@pytest.mark.parametrize("kv_mode", ["research_rerope", "fast_path"])
+@pytest.mark.parametrize(
+    ("kv_mode", "is_hybrid", "expected_fallbacks"),
+    [
+        ("research_rerope", True, {"non_sliceable_hybrid_cache": 2}),
+        ("research_rerope", False, {"detached_chunk_missing": 2}),
+        ("fast_path", True, {}),
+    ],
+)
 def test_admin_stats_fallbacks_and_serving_research_rerope_vs_fast_path(
     tmp_path: Path,
     kv_mode: str,
+    is_hybrid: bool,
+    expected_fallbacks: dict[str, int],
 ) -> None:
     runtime, key = _seed_fallback_runtime(tmp_path)
     expand_key = "sha256:expandfb00000001"
@@ -962,8 +971,10 @@ def test_admin_stats_fallbacks_and_serving_research_rerope_vs_fast_path(
         specprefill_draft_path = None
         is_running = True
         cache_config = ModelCacheConfig.from_cache_list(
-            [KVCache(), RotatingKVCache(max_size=128)],
-            model_name="gemma-4",
+            [KVCache(), RotatingKVCache(max_size=128)]
+            if is_hybrid
+            else [KVCache(), KVCache()],
+            model_name="gemma-4" if is_hybrid else "qwen3-vl-8b",
         )
 
         def __init__(self) -> None:
@@ -1065,14 +1076,47 @@ def test_admin_stats_fallbacks_and_serving_research_rerope_vs_fast_path(
             assert stats_resp.status_code == 200
             stats = stats_resp.json()
             assert stats["mode"] == kv_mode
-            if kv_mode == "research_rerope":
-                assert stats["kv_index_fallbacks_to_path_a"] == {
-                    "non_sliceable_hybrid_cache": 2
-                }
-            else:
-                assert stats["kv_index_fallbacks_to_path_a"] == {}
+            assert stats["kv_index_fallbacks_to_path_a"] == expected_fallbacks
     finally:
         omlx_server._server_state.global_settings = prev_gs
         omlx_server._server_state.engine_pool = prev_pool
         set_kv_index_runtime(None)
         runtime.index.close()
+
+
+def test_get_backbone_unwraps_outer_language_model_wrapper(tmp_path: Path) -> None:
+    inner = _FixtureTransformerModel(num_layers=2, hidden_size=64, num_heads=2, head_dim=32)
+    mx.eval(inner.parameters())
+
+    class _OuterLanguageModel:
+        def __init__(self, backbone: _FixtureTransformerModel) -> None:
+            self.model = backbone
+
+        @property
+        def layers(self) -> list[object]:
+            return self.model.layers
+
+    wrapped = _OuterLanguageModel(inner)
+    store = DetachedChunkStore(
+        tmp_path / "detached",
+        ssd_cache_max_size_bytes=16 * 1024 * 1024,
+    )
+    chunk_tokens = list(range(10, 42))
+    rec = build_detached_chunk(
+        wrapped,
+        chunk_tokens,
+        store=store,
+        layer_cache_signature="outer-lm-sig",
+    )
+    prefix_caches = _make_caches(2)
+    inner(mx.array([list(range(1, 17))], dtype=mx.int32), cache=prefix_caches)
+    mx.eval(*[arr for c in prefix_caches for arr in c.keys_and_values()])
+    hyd = hydrate_detached_chunk_and_repair(
+        wrapped,
+        rec.chunk_id,
+        chunk_tokens,
+        prefix_caches=prefix_caches,
+        store=store,
+    )
+    assert hyd.pos_new == 16
+    assert hyd.seq_len == 32

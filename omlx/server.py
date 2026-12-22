@@ -2353,6 +2353,8 @@ def _record_path_b_fallback_if_ineligible(
     elig = check_path_b_eligibility(cache_config=cache_config)
     if not elig.eligible:
         runtime.record_fallback_to_path_a(elig.reason)
+    else:
+        runtime.record_fallback_to_path_a("detached_chunk_missing")
 
 
 def _apply_kv_index_preprocess(
