@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 
 KV_INDEX_MODES = frozenset({"fast_path", "research_rerope"})
 DEFAULT_MIN_DEFLATE_TOKENS = 128
+DEFAULT_APPEND_ONLY_OVERSIZED_TOKENS = 2048
+DEFAULT_DEFLATE_BUDGET_TOKENS = 24576
 
 _EXISTING_KV_STUB_RE = re.compile(r"^\[kv:[^\s|\]]+(?:\s*\|[^\]]*)?\]$")
 _FLATTENED_TOOL_RESULT_RE = re.compile(
@@ -282,6 +284,27 @@ def append_kv_lookup_tool(
     return existing
 
 
+def _estimate_messages_tokens(
+    messages: Sequence[dict], counter: Callable[[str], int]
+) -> int:
+    total = 0
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, str):
+            total += counter(content)
+        tool_responses = msg.get("tool_responses")
+        if isinstance(tool_responses, list):
+            for item in tool_responses:
+                if not isinstance(item, dict) or "response" not in item:
+                    continue
+                resp = item["response"]
+                if isinstance(resp, str):
+                    total += counter(resp)
+                elif isinstance(resp, (dict, list)):
+                    total += counter(json.dumps(resp, ensure_ascii=False))
+    return total
+
+
 def canonicalize_stateless_messages(
     messages: list[dict],
     *,
@@ -289,6 +312,8 @@ def canonicalize_stateless_messages(
     active_tail_turns: int = 2,
     stub_max_tokens: int = DEFAULT_MAX_STUB_TOKENS,
     min_deflate_tokens: int = DEFAULT_MIN_DEFLATE_TOKENS,
+    append_only_oversized_tokens: int = 0,
+    deflate_budget_tokens: int = 0,
     enabled: bool = True,
     model_id: str = "",
     project_path: str = "",
@@ -296,7 +321,7 @@ def canonicalize_stateless_messages(
     ttl_s: float = DEFAULT_TTL_S,
     token_counter: Callable[[str], int] | None = None,
 ) -> CanonicalizeResult:
-    """Deflate historical tool messages older than the active tail into deterministic stubs."""
+    """Deflate oversized tool results append-only and older tail turns above budget."""
     if not enabled or index is None or not messages:
         return CanonicalizeResult(
             messages=messages,
@@ -325,11 +350,7 @@ def canonicalize_stateless_messages(
                 else:
                     continue
                 tool_entries.append((idx, tr_idx, "", raw_resp, item))
-    if active_tail_turns > 0:
-        older_entries = tool_entries[:-active_tail_turns]
-    else:
-        older_entries = tool_entries
-    if not older_entries:
+    if not tool_entries:
         return CanonicalizeResult(
             messages=messages,
             deflated_count=0,
@@ -338,16 +359,42 @@ def canonicalize_stateless_messages(
         )
 
     counter = token_counter if token_counter is not None else _default_token_count
+    older_count = (
+        max(0, len(tool_entries) - active_tail_turns)
+        if active_tail_turns > 0
+        else len(tool_entries)
+    )
+    rolling_enabled = (
+        deflate_budget_tokens <= 0
+        or _estimate_messages_tokens(messages, counter) >= deflate_budget_tokens
+    )
+    if not rolling_enabled and append_only_oversized_tokens <= 0:
+        return CanonicalizeResult(
+            messages=messages,
+            deflated_count=0,
+            tokens_saved=0,
+            stub_keys=(),
+        )
+
     updated: list[dict] | None = None
     deflated_count = 0
     tokens_saved = 0
     stub_keys: list[str] = []
 
-    for idx, tr_idx, prefix, raw_content, label_carrier in older_entries:
+    for entry_pos, (idx, tr_idx, prefix, raw_content, label_carrier) in enumerate(
+        tool_entries
+    ):
         if _EXISTING_KV_STUB_RE.fullmatch(raw_content.strip()):
             continue
         clean_text, was_redacted = redact_secrets(raw_content)
         token_count = counter(clean_text)
+        is_oversized = (
+            append_only_oversized_tokens > 0
+            and token_count >= append_only_oversized_tokens
+        )
+        in_rolling_window = rolling_enabled and entry_pos < older_count
+        if not is_oversized and not in_rolling_window:
+            continue
         if token_count <= min_deflate_tokens:
             continue
         key = make_chunk_key(clean_text)

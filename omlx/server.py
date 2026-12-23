@@ -226,6 +226,8 @@ from .api.utils import (
 from .cache.hybrid_cache import ModelCacheConfig
 from .cache.kv_hashmap_rerope import check_path_b_eligibility
 from .cache.kv_index_runtime import (
+    DEFAULT_APPEND_ONLY_OVERSIZED_TOKENS,
+    DEFAULT_DEFLATE_BUDGET_TOKENS,
     KVIndexRuntime,
     ResolvedKVIndexSettings,
     append_kv_lookup_tool,
@@ -2375,6 +2377,8 @@ def _apply_kv_index_preprocess(
         index=runtime.index,
         active_tail_turns=kv_cfg.active_tail_turns,
         stub_max_tokens=kv_cfg.stub_max_tokens,
+        append_only_oversized_tokens=DEFAULT_APPEND_ONLY_OVERSIZED_TOKENS,
+        deflate_budget_tokens=DEFAULT_DEFLATE_BUDGET_TOKENS,
         enabled=True,
         model_id=resolved_model or "",
         project_path=project_path,

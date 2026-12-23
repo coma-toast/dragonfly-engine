@@ -1274,3 +1274,108 @@ def test_gemma4_tool_responses_deflation_and_runtime_base_path(tmp_path: Path):
         runtime.index.close()
     finally:
         set_kv_index_runtime(None)
+
+
+def test_canonicalize_append_only_oversized_preserves_prefix_across_turns(
+    tmp_path: Path,
+):
+    from omlx.cache.kv_hashmap_index import KVHashMapIndex
+
+    index = KVHashMapIndex(db_path=tmp_path / "kv_index.db", enabled=True)
+    try:
+        big_tool_1 = "oversized_payload_one " * 300
+        big_tool_2 = "oversized_payload_two " * 300
+        small_tool_3 = "compact_ok"
+
+        turn2_msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "turn 1"},
+            {"role": "assistant", "content": "calling tool 1"},
+            {"role": "tool", "name": "eval_1", "content": big_tool_1},
+        ]
+        canon_t2 = canonicalize_stateless_messages(
+            turn2_msgs,
+            index=index,
+            active_tail_turns=2,
+            min_deflate_tokens=128,
+            append_only_oversized_tokens=512,
+            deflate_budget_tokens=24576,
+            enabled=True,
+            session_id="sess-append",
+        )
+        assert canon_t2.deflated_count == 1
+        assert canon_t2.messages[3]["content"].startswith("[kv:sha256:")
+
+        turn4_msgs = turn2_msgs + [
+            {"role": "assistant", "content": "calling tool 2"},
+            {"role": "tool", "name": "eval_2", "content": big_tool_2},
+            {"role": "assistant", "content": "calling tool 3"},
+            {"role": "tool", "name": "eval_3", "content": small_tool_3},
+        ]
+        canon_t4 = canonicalize_stateless_messages(
+            turn4_msgs,
+            index=index,
+            active_tail_turns=2,
+            min_deflate_tokens=128,
+            append_only_oversized_tokens=512,
+            deflate_budget_tokens=24576,
+            enabled=True,
+            session_id="sess-append",
+        )
+        # Prefix through Turn 2 is byte-identical on Turn 4 (no cache invalidation).
+        assert canon_t4.messages[:4] == canon_t2.messages
+        assert canon_t4.messages[5]["content"].startswith("[kv:sha256:")
+        assert canon_t4.messages[7]["content"] == small_tool_3
+    finally:
+        index.close()
+
+
+def test_canonicalize_budget_gate_skips_rolling_deflation_below_threshold(
+    tmp_path: Path,
+):
+    from omlx.cache.kv_hashmap_index import KVHashMapIndex
+
+    index = KVHashMapIndex(db_path=tmp_path / "kv_index.db", enabled=True)
+    try:
+        mod_1 = "moderate_tool_body_one " * 40
+        mod_2 = "moderate_tool_body_two " * 40
+        mod_3 = "moderate_tool_body_three " * 40
+
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "turn 1"},
+            {"role": "tool", "name": "t1", "content": mod_1},
+            {"role": "tool", "name": "t2", "content": mod_2},
+            {"role": "tool", "name": "t3", "content": mod_3},
+        ]
+        # Below deflate_budget_tokens: rolling tail-2 deflation stays idle.
+        below = canonicalize_stateless_messages(
+            msgs,
+            index=index,
+            active_tail_turns=2,
+            min_deflate_tokens=128,
+            append_only_oversized_tokens=2048,
+            deflate_budget_tokens=24576,
+            enabled=True,
+            session_id="sess-budget",
+        )
+        assert below.deflated_count == 0
+        assert below.messages == msgs
+
+        # At or above deflate_budget_tokens: rolling tail-2 deflation engages.
+        above = canonicalize_stateless_messages(
+            msgs,
+            index=index,
+            active_tail_turns=2,
+            min_deflate_tokens=128,
+            append_only_oversized_tokens=2048,
+            deflate_budget_tokens=500,
+            enabled=True,
+            session_id="sess-budget",
+        )
+        assert above.deflated_count == 1
+        assert above.messages[2]["content"].startswith("[kv:sha256:")
+        assert above.messages[3]["content"] == mod_2
+        assert above.messages[4]["content"] == mod_3
+    finally:
+        index.close()
