@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="536" viewBox="0 0 960 536" role="img" aria-label="Experiment 3: KV Hash-Map Index Phase 1-3 Results">
+  <title>Experiment 3: KV Hash-Map Index Phase 1-3 Results</title>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { fill: #ececef; font-size: 18px; font-weight: 700; }
+      .sub { fill: #9a9aa2; font-size: 11.5px; }
+      .sec { fill: #ececef; font-size: 13px; font-weight: 700; }
+      .item-t { fill: #ececef; font-size: 11.5px; font-weight: 600; }
+      .item-s { fill: #9a9aa2; font-size: 10px; }
+      .kpi-lbl { fill: #9a9aa2; font-size: 9.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+      .kpi-val { font-size: 19px; font-weight: 800; }
+      .kpi-sub { fill: #9a9aa2; font-size: 9.5px; }
+      .axis { fill: #9a9aa2; font-size: 9.5px; }
+      .legend { fill: #ececef; font-size: 10px; font-weight: 500; }
+      .grid { stroke: #2c2c31; stroke-width: 1; stroke-dasharray: 3 3; }
+      .badge-txt { font-size: 9.5px; font-weight: 700; }
+    </style>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+    </marker>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowOrange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb923c"/>
+    </marker>
+  </defs>
+  <rect width="960" height="536" rx="16" fill="#121214"/>
+  <rect x="1" y="1" width="958" height="534" rx="15" fill="none" stroke="#2c2c31" stroke-width="1.5"/>
+
+  <circle cx="32" cy="34" r="5" fill="#4ade80"/>
+  <text x="46" y="39" class="title">Experiment 3 — KV Hash-Map Index (Path A, A+ &amp; Gated Path B)</text>
+  <rect x="784" y="22" width="148" height="19" rx="9.5" fill="#4ade80" fill-opacity="0.14" stroke="#4ade80" stroke-opacity="0.45" stroke-width="1"/><text x="858.0" y="35" text-anchor="middle" fill="#4ade80" class="badge-txt">M2 MAX 64GB · 32K / 64K</text>
+  <text x="32" y="59" class="sub">Deflates older turns to canonical [kv_ref] stubs + on-demand kv_lookup. Path A wins massively; Path B failed QA gate &amp; stays off.</text>
+
+  <rect x="28" y="78" width="904" height="236" rx="12" fill="#1c1c1f" stroke="#2c2c31"/>
+  <text x="46" y="102" class="sec">Phase 1 &amp; 2 — Path A (Exact Prefix Deflation) vs Baseline Multi-Hop QA</text>
+  <rect x="790" y="88" width="126" height="19" rx="9.5" fill="#4ade80" fill-opacity="0.14" stroke="#4ade80" stroke-opacity="0.45" stroke-width="1"/><text x="853.0" y="101" text-anchor="middle" fill="#4ade80" class="badge-txt">PATH A: 100% QA PASS</text>
+  <text x="46" y="119" class="item-s">Active tail-2 turns inline + immutable stubs (~1 ms hydration, 100% prefix cache hit, 0 extra KV SSD writes)</text>
+<text x="172" y="142" fill="#ececef" font-size="10.5" font-weight="700">Active Prompt Tokens</text><rect x="352" y="133" width="8" height="8" rx="1.5" fill="#64748b"/><text x="364" y="141" class="axis">Base</text><rect x="404" y="133" width="8" height="8" rx="1.5" fill="#4ade80"/><text x="416" y="141" class="axis">Path A</text><text x="46" y="170" fill="#ececef" font-size="10" class="mono">Qwen4-35B · 32K</text><rect x="172" y="158" width="88.1" height="10" rx="3" fill="#64748b" fill-opacity="0.72"/><text x="265.1" y="166.5" class="axis mono">33.5k</text><rect x="172" y="171" width="21.1" height="10" rx="3" fill="#4ade80"/><text x="198.1" y="179.5" fill="#4ade80" font-size="9.5" font-weight="700" class="mono">8.0k (-76.1%)</text><text x="46" y="205" fill="#ececef" font-size="10" class="mono">Qwen4-35B · 64K</text><rect x="172" y="193" width="181.6" height="10" rx="3" fill="#64748b" fill-opacity="0.72"/><text x="358.6" y="201.5" class="axis mono">69.0k</text><rect x="172" y="206" width="33.1" height="10" rx="3" fill="#4ade80"/><text x="210.1" y="214.5" fill="#4ade80" font-size="9.5" font-weight="700" class="mono">12.6k (-81.8%)</text><text x="46" y="240" fill="#ececef" font-size="10" class="mono">gemma-4-12B · 32K</text><rect x="172" y="228" width="91.6" height="10" rx="3" fill="#64748b" fill-opacity="0.72"/><text x="268.6" y="236.5" class="axis mono">34.8k</text><rect x="172" y="241" width="23.3" height="10" rx="3" fill="#4ade80"/><text x="200.3" y="249.5" fill="#4ade80" font-size="9.5" font-weight="700" class="mono">8.9k (-74.5%)</text><text x="46" y="275" fill="#ececef" font-size="10" class="mono">gemma-4-12B · 64K</text><rect x="172" y="263" width="183.6" height="10" rx="3" fill="#64748b" fill-opacity="0.72"/><text x="360.6" y="271.5" class="axis mono">69.8k</text><rect x="172" y="276" width="37.6" height="10" rx="3" fill="#4ade80"/><text x="214.6" y="284.5" fill="#4ade80" font-size="9.5" font-weight="700" class="mono">14.3k (-79.5%)</text><line x1="484" x2="484" y1="132" y2="292" stroke="#2c2c31" stroke-width="1"/><text x="500" y="142" fill="#ececef" font-size="10.5" font-weight="700">p95 TTFT (seconds)</text><rect x="668" y="133" width="8" height="8" rx="1.5" fill="#64748b"/><text x="680" y="141" class="axis">Base</text><rect x="720" y="133" width="8" height="8" rx="1.5" fill="#38bdf8"/><text x="732" y="141" class="axis">Path A</text><text x="914" y="141" text-anchor="end" class="axis">QA (A | A+)</text><rect x="500" y="158" width="44.7" height="10" rx="3" fill="#64748b" fill-opacity="0.72"/><text x="549.7" y="166.5" class="axis mono">120.5s</text><rect x="500" y="171" width="10.8" height="10" rx="3" fill="#38bdf8"/><text x="515.8" y="179.5" fill="#38bdf8" font-size="9.5" font-weight="700" class="mono">29.2s (-75.7%)</text><text x="914" y="173" text-anchor="end" fill="#4ade80" font-size="9" font-weight="700" class="mono">A 100% | A+ 100%</text><rect x="500" y="193" width="75.5" height="10" rx="3" fill="#64748b" fill-opacity="0.72"/><text x="580.5" y="201.5" class="axis mono">203.6s</text><rect x="500" y="206" width="17.8" height="10" rx="3" fill="#38bdf8"/><text x="522.8" y="214.5" fill="#38bdf8" font-size="9.5" font-weight="700" class="mono">48.0s (-76.4%)</text><text x="914" y="208" text-anchor="end" fill="#4ade80" font-size="9" font-weight="700" class="mono">A 100% | A+ 100%</text><rect x="500" y="228" width="80.1" height="10" rx="3" fill="#64748b" fill-opacity="0.72"/><text x="585.1" y="236.5" class="axis mono">216.1s</text><rect x="500" y="241" width="18.7" height="10" rx="3" fill="#38bdf8"/><text x="523.7" y="249.5" fill="#38bdf8" font-size="9.5" font-weight="700" class="mono">50.4s (-76.7%)</text><text x="914" y="243" text-anchor="end" fill="#4ade80" font-size="9" font-weight="700" class="mono">A 100% | A+ 100%</text><rect x="500" y="263" width="196.4" height="10" rx="3" fill="#64748b" fill-opacity="0.72"/><text x="701.4" y="271.5" class="axis mono">529.8s</text><rect x="500" y="276" width="30.2" height="10" rx="3" fill="#38bdf8"/><text x="535.2" y="284.5" fill="#38bdf8" font-size="9.5" font-weight="700" class="mono">81.4s (-84.6%)</text><text x="914" y="278" text-anchor="end" fill="#fb923c" font-size="9" font-weight="700" class="mono">A 100% | A+ 75%!</text><text x="46" y="303" class="axis">Path A+ (SpecPrefill chunk scoring) hit 75% QA (3/4) on gemma-4-12B 64K -&gt; kept opt-in / off by default. Hydration latency: 0.96-1.21 ms.</text>
+  <rect x="28" y="328" width="452" height="188" rx="12" fill="#1c1c1f" stroke="#fb923c" stroke-opacity="0.5"/>
+  <text x="44" y="352" class="sec">Phase 3 — Pure-KVCache Path B Gate</text>
+  <rect x="302" y="338" width="162" height="19" rx="9.5" fill="#fb923c" fill-opacity="0.14" stroke="#fb923c" stroke-opacity="0.45" stroke-width="1"/><text x="383.0" y="351" text-anchor="middle" fill="#fb923c" class="badge-txt">NOT PROMOTED (75% &lt; 97%)</text>
+  <text x="44" y="369" class="item-s">Qwen3-VL-8B · 36-layer bfloat16 · 64K · 1,389.7 MB / 4 GB detached cap</text>
+<text x="44" y="400" fill="#ececef" font-size="10" class="mono">Path A (exact)</text><rect x="166" y="389" width="164" height="13" rx="6.5" fill="#242429"/><rect x="166" y="389" width="153.4" height="13" rx="6.5" fill="#64748b"/><text x="338" y="399.5" fill="#4ade80" font-size="9.5" font-weight="700" class="mono">10.76s · 4/4 QA (100%)</text><text x="44" y="428" fill="#ececef" font-size="10" class="mono">Path A+ (policy)</text><rect x="166" y="417" width="164" height="13" rx="6.5" fill="#242429"/><rect x="166" y="417" width="153.6" height="13" rx="6.5" fill="#38bdf8"/><text x="338" y="427.5" fill="#4ade80" font-size="9.5" font-weight="700" class="mono">10.77s · 4/4 QA (100%)</text><text x="44" y="456" fill="#ececef" font-size="10" class="mono">Path B (15% HKVD)</text><rect x="166" y="445" width="164" height="13" rx="6.5" fill="#242429"/><rect x="166" y="445" width="44.9" height="13" rx="6.5" fill="#fb923c"/><text x="338" y="455.5" fill="#fb923c" font-size="9.5" font-weight="700" class="mono">3.15s · 3/4 QA (75%)</text>
+  <rect x="44" y="474" width="420" height="30" rx="6" fill="#121214" stroke="#2c2c31"/>
+  <text x="54" y="492" class="item-s">3.4x faster (-70.7%, cos=0.942, KL=0.893), but missed chain_42_00 (KL=2.355).</text>
+
+  <rect x="496" y="328" width="436" height="188" rx="12" fill="#1c1c1f" stroke="#4ade80" stroke-opacity="0.45"/>
+  <text x="512" y="352" class="sec">Live HTTP 64K Safety Fallback Matrix</text>
+  <rect x="778" y="338" width="138" height="19" rx="9.5" fill="#4ade80" fill-opacity="0.14" stroke="#4ade80" stroke-opacity="0.45" stroke-width="1"/><text x="847.0" y="351" text-anchor="middle" fill="#4ade80" class="badge-txt">32/32 SAFE FALLBACK</text>
+  <text x="512" y="369" class="item-s">research_rerope gates hybrid/missing caches cleanly back to Path A</text>
+
+  <text x="512" y="393" class="kpi-lbl">Model (Cache Type)</text>
+  <text x="692" y="393" class="kpi-lbl">Fallback Reason</text>
+  <text x="870" y="393" text-anchor="end" class="kpi-lbl">Count</text>
+  <text x="914" y="393" text-anchor="end" class="kpi-lbl">QA</text>
+  <line x1="512" x2="914" y1="399" y2="399" stroke="#2c2c31" stroke-width="1"/>
+<text x="512" y="418" fill="#ececef" font-size="9.5" class="mono">Qwen4-35B (GDN+QSA)</text><text x="692" y="418" fill="#9a9aa2" font-size="9" class="mono">non_sliceable_hybrid</text><text x="870" y="418" text-anchor="end" fill="#38bdf8" font-size="9.5" font-weight="700" class="mono">10/10</text><text x="914" y="418" text-anchor="end" fill="#4ade80" font-size="9.5" font-weight="700" class="mono">4/4</text><text x="512" y="442" fill="#ececef" font-size="9.5" class="mono">gemma-4-12B (Rotating)</text><text x="692" y="442" fill="#9a9aa2" font-size="9" class="mono">non_sliceable_hybrid</text><text x="870" y="442" text-anchor="end" fill="#38bdf8" font-size="9.5" font-weight="700" class="mono">10/10</text><text x="914" y="442" text-anchor="end" fill="#4ade80" font-size="9.5" font-weight="700" class="mono">4/4</text><text x="512" y="466" fill="#ececef" font-size="9.5" class="mono">Qwen3-VL-8B (Pure KV)</text><text x="692" y="466" fill="#9a9aa2" font-size="9" class="mono">detached_chunk_miss</text><text x="870" y="466" text-anchor="end" fill="#38bdf8" font-size="9.5" font-weight="700" class="mono">12/12</text><text x="914" y="466" text-anchor="end" fill="#4ade80" font-size="9.5" font-weight="700" class="mono">4/4</text>
+  <rect x="512" y="474" width="404" height="30" rx="6" fill="#121214" stroke="#2c2c31"/>
+  <text x="522" y="492" class="item-s">0 Path B corruptions · 0/12 B hits on server · Path B stays gated off (R-06).</text>
+</svg>

@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="444" viewBox="0 0 960 444" role="img" aria-label="Dragonfly and Dragonfly Engine Ecosystem Architecture">
+  <title>Dragonfly and Dragonfly Engine Ecosystem Architecture</title>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { fill: #ececef; font-size: 18px; font-weight: 700; }
+      .sub { fill: #9a9aa2; font-size: 11.5px; }
+      .sec { fill: #ececef; font-size: 13px; font-weight: 700; }
+      .item-t { fill: #ececef; font-size: 11.5px; font-weight: 600; }
+      .item-s { fill: #9a9aa2; font-size: 10px; }
+      .kpi-lbl { fill: #9a9aa2; font-size: 9.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+      .kpi-val { font-size: 19px; font-weight: 800; }
+      .kpi-sub { fill: #9a9aa2; font-size: 9.5px; }
+      .axis { fill: #9a9aa2; font-size: 9.5px; }
+      .legend { fill: #ececef; font-size: 10px; font-weight: 500; }
+      .grid { stroke: #2c2c31; stroke-width: 1; stroke-dasharray: 3 3; }
+      .badge-txt { font-size: 9.5px; font-weight: 700; }
+    </style>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+    </marker>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowOrange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb923c"/>
+    </marker>
+  </defs>
+  <rect width="960" height="444" rx="16" fill="#121214"/>
+  <rect x="1" y="1" width="958" height="442" rx="15" fill="none" stroke="#2c2c31" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <circle cx="32" cy="34" r="5" fill="#38bdf8"/>
+  <text x="46" y="39" class="title">Dragonfly Engine + Companion Dragonfly</text>
+  <rect x="788" y="22" width="144" height="19" rx="9.5" fill="#4ade80" fill-opacity="0.14" stroke="#4ade80" stroke-opacity="0.45" stroke-width="1"/><text x="860.0" y="35" text-anchor="middle" fill="#4ade80" class="badge-txt">ZERO LOCK-IN STACK</text>
+  <text x="32" y="59" class="sub">Run either service standalone, or pair them over HTTP for prewarmed drafting, compaction overlays, and KV hash-map context deflation.</text>
+
+  <!-- Column 1: Clients & Agents -->
+  <rect x="28" y="80" width="212" height="314" rx="12" fill="#1c1c1f" stroke="#2c2c31"/>
+  <text x="44" y="106" class="sec">Agents &amp; API Clients</text>
+  <text x="44" y="122" class="item-s">OpenAI / Anthropic / MCP</text>
+
+  <rect x="42" y="136" width="184" height="58" rx="8" fill="#242429" stroke="#2c2c31"/>
+  <text x="54" y="156" class="item-t">Coding Agents</text>
+  <text x="54" y="172" class="item-s">Claude Code, Codex, Cursor,</text>
+  <text x="54" y="185" class="item-s">OpenCode, Copilot, Vibe, Pi</text>
+
+  <rect x="42" y="204" width="184" height="54" rx="8" fill="#242429" stroke="#2c2c31"/>
+  <text x="54" y="224" class="item-t">Model-Agnostic MCP</text>
+  <text x="54" y="240" class="item-s mono">get_context_capsule · ctx_*</text>
+  <text x="54" y="252" class="item-s mono">hof_* · mem_* · diff_impact</text>
+
+  <rect x="42" y="268" width="184" height="54" rx="8" fill="#242429" stroke="#2c2c31"/>
+  <text x="54" y="288" class="item-t">Direct Inference APIs</text>
+  <text x="54" y="304" class="item-s mono">/v1/chat/completions</text>
+  <text x="54" y="316" class="item-s mono">/v1/messages · /v1/rerank</text>
+
+  <rect x="42" y="332" width="184" height="48" rx="8" fill="#242429" stroke="#4ade80" stroke-opacity="0.35"/>
+  <text x="54" y="352" fill="#4ade80" font-size="10.5" font-weight="700">1-Click Launchers</text>
+  <text x="54" y="367" fill="#9a9aa2" font-size="9" class="mono">dragonfly-engine launch codex</text>
+
+  <!-- Arrow Col1 -> Col2 -->
+  <line x1="242" y1="205" x2="282" y2="205" stroke="#4ade80" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
+  <line x1="282" y1="223" x2="242" y2="223" stroke="#4ade80" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
+  <text x="262" y="196" text-anchor="middle" fill="#9a9aa2" font-size="9" font-weight="600">MCP</text>
+  <text x="262" y="238" text-anchor="middle" fill="#9a9aa2" font-size="9" class="mono">:7821</text>
+
+  <!-- Arrow Col1 -> Col3 (bottom bypass path) -->
+  <path d="M 134 394 L 134 416 L 780 416 L 780 398" fill="none" stroke="#38bdf8" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#arrowCyan)"/>
+  <rect x="330" y="405" width="290" height="20" rx="10" fill="#121214" stroke="#2c2c31"/>
+  <text x="475" y="418" text-anchor="middle" fill="#38bdf8" font-size="9.5" font-weight="600">Direct API (:8000) — works without Dragonfly</text>
+
+  <!-- Column 2: Companion Dragonfly -->
+  <rect x="286" y="80" width="286" height="314" rx="12" fill="#1c1c1f" stroke="#4ade80" stroke-opacity="0.45" stroke-width="1.5"/>
+  <text x="302" y="106" class="sec">Companion Dragonfly</text>
+  <rect x="454" y="92" width="106" height="19" rx="9.5" fill="#4ade80" fill-opacity="0.14" stroke="#4ade80" stroke-opacity="0.45" stroke-width="1"/><text x="507.0" y="105" text-anchor="middle" fill="#4ade80" class="badge-txt">ANY LLM / CLOUD</text>
+  <text x="302" y="122" class="item-s">Go + Tree-sitter + ONNX + SQLite FTS5</text>
+
+  <rect x="300" y="136" width="258" height="58" rx="8" fill="#242429" stroke="#2c2c31"/>
+  <text x="312" y="155" class="item-t">AST Retrieval &amp; Impact Safety</text>
+  <text x="312" y="170" class="item-s">-74.8% prompt tokens (3.96x) · &lt;25ms warm</text>
+  <text x="312" y="183" class="item-s">-88.0% creative agentic suite (428k -&gt; 51k)</text>
+
+  <rect x="300" y="204" width="258" height="54" rx="8" fill="#242429" stroke="#2c2c31"/>
+  <text x="312" y="223" class="item-t">Virtual Context · Handoff · Memory</text>
+  <text x="312" y="238" fill="#9a9aa2" font-size="9.3" class="mono">ctx_* edits · hof_* handoffs</text>
+  <text x="312" y="250" fill="#9a9aa2" font-size="9.3" class="mono">mem_* temporal rules · doc cache</text>
+
+  <rect x="300" y="268" width="258" height="54" rx="8" fill="#242429" stroke="#2c2c31"/>
+  <text x="312" y="287" class="item-t">Native Go N-Gram Optimizer</text>
+  <text x="312" y="302" class="item-s mono">dragonfly optimize analyze / prewarm</text>
+  <text x="312" y="314" class="item-s">0.81s cold / 0.18s warm (1k files · 45 MiB)</text>
+
+  <rect x="300" y="332" width="258" height="48" rx="8" fill="#242429" stroke="#2c2c31"/>
+  <text x="312" y="351" class="item-t">React Dashboard &amp; Prometheus</text>
+  <text x="312" y="366" fill="#9a9aa2" font-size="9.3" class="mono">:7830 · Standalone when Engine off</text>
+
+  <!-- Bidirectional Bridge Col2 <-> Col3 -->
+  <line x1="574" y1="176" x2="624" y2="176" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+  <text x="599" y="168" text-anchor="middle" fill="#38bdf8" font-size="8.5" font-weight="700">prewarm</text>
+
+  <line x1="574" y1="226" x2="624" y2="226" stroke="#818cf8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+  <text x="599" y="218" text-anchor="middle" fill="#818cf8" font-size="8.5" font-weight="700">compact</text>
+
+  <line x1="624" y1="276" x2="574" y2="276" stroke="#fb923c" stroke-width="1.8" marker-end="url(#arrowOrange)"/>
+  <text x="599" y="268" text-anchor="middle" fill="#fb923c" font-size="8.5" font-weight="700">kv_ref</text>
+
+  <line x1="624" y1="326" x2="574" y2="326" stroke="#4ade80" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
+  <text x="599" y="318" text-anchor="middle" fill="#4ade80" font-size="8.5" font-weight="700">telemetry</text>
+
+  <text x="599" y="346" text-anchor="middle" fill="#9a9aa2" font-size="8" font-weight="600">Optional</text>
+  <text x="599" y="357" text-anchor="middle" fill="#9a9aa2" font-size="8" font-weight="600">HTTP</text>
+
+  <!-- Column 3: Dragonfly Engine -->
+  <rect x="628" y="80" width="304" height="314" rx="12" fill="#1c1c1f" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.5"/>
+  <text x="644" y="106" class="sec">Dragonfly Engine</text>
+  <rect x="790" y="92" width="130" height="19" rx="9.5" fill="#38bdf8" fill-opacity="0.14" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1"/><text x="855.0" y="105" text-anchor="middle" fill="#38bdf8" class="badge-txt">APPLE SILICON MLX</text>
+  <text x="644" y="122" class="item-s">oMLX fork · :8000 API / /admin / menubar</text>
+
+  <rect x="642" y="136" width="276" height="58" rx="8" fill="#242429" stroke="#2c2c31"/>
+  <text x="654" y="155" class="item-t">Production Inference &amp; Tiered KV</text>
+  <text x="654" y="170" class="item-s">BatchGenerator · RAM hot + SSD cold KV</text>
+  <text x="654" y="183" class="item-s">Affine4/8 KV · VLM/OCR/audio/embeddings</text>
+
+  <rect x="642" y="204" width="276" height="54" rx="8" fill="#242429" stroke="#2c2c31"/>
+  <text x="654" y="223" class="item-t">Metal Kernels &amp; Multi-Mac Cluster</text>
+  <text x="654" y="238" class="item-s">GLM-5 30x DSA · Qwen4 QSA/GDN · MTP</text>
+  <text x="654" y="250" class="item-s">DFlash2 · Prefill accel · CUDA helper</text>
+
+  <rect x="642" y="268" width="276" height="54" rx="8" fill="#242429" stroke="#fb923c" stroke-opacity="0.45"/>
+  <text x="654" y="287" class="item-t">Opt-In Research Overlays (default off)</text>
+  <text x="654" y="302" class="item-s mono">RepoNgram · session_suffix Tier 1b</text>
+  <text x="654" y="314" class="item-s mono">KV Hash-Map Index (Path A/A+/B)</text>
+
+  <rect x="642" y="332" width="276" height="48" rx="8" fill="#242429" stroke="#2c2c31"/>
+  <text x="654" y="351" class="item-t">Dual-Dashboard Glow &amp; Parity</text>
+  <text x="654" y="366" class="item-s">61.4 vs 59.0 TPS (exp off) vs stock oMLX</text>
+</svg>
