@@ -234,6 +234,7 @@ from .cache.kv_index_runtime import (
     execute_kv_lookup_tool_calls,
     expand_inline_markers,
     get_kv_index_runtime,
+    has_kv_stubs,
     is_kv_lookup_only_tool_calls,
     resolve_kv_index_settings,
 )
@@ -5396,6 +5397,7 @@ def _resolve_template_tools(
     request: ChatCompletionRequest,
     engine: BaseEngine,
     resolved_model: str | None,
+    messages: Sequence[dict] | None = None,
 ) -> list[dict] | None:
     """Return the request tools, plus exposed MCP tools, in template form."""
     # Merge MCP tools with user-provided tools unless the request explicitly
@@ -5425,7 +5427,8 @@ def _resolve_template_tools(
     if not tools_disabled:
         tools_for_template = append_kv_lookup_tool(
             tools_for_template,
-            enabled=_resolve_kv_index_settings(request.model).enabled,
+            enabled=_resolve_kv_index_settings(request.model).enabled
+            and (messages is None or has_kv_stubs(messages)),
         )
     # Gemma 4 drops required params that lack descriptions — enrich them
     if tools_for_template and "gemma" in (resolved_model or "").lower():
@@ -5583,7 +5586,9 @@ async def create_chat_completion(
         native_response_format = _native_response_format(
             engine, response_format, structured_outputs
         )
-        tools_for_template = _resolve_template_tools(request, engine, resolved_model)
+        tools_for_template = _resolve_template_tools(
+            request, engine, resolved_model, messages=messages
+        )
         if native_response_format is None and (
             structured_outputs is not None or response_format
         ):
@@ -9053,7 +9058,9 @@ async def _tokenize_chat_messages(
         chat_request, engine, resolved_model, max_tool_result_tokens
     )
     is_partial = chat_messages.is_partial or request.continue_final_message
-    tools_for_template = _resolve_template_tools(chat_request, engine, resolved_model)
+    tools_for_template = _resolve_template_tools(
+        chat_request, engine, resolved_model, messages=chat_messages.messages
+    )
     _apply_preserve_thinking_default(resolved_model, merged_ct_kwargs)
     await _ensure_tokenizer_for_system_probe(engine, chat_messages.messages)
     messages = prepare_system_messages_for_template(
@@ -9384,7 +9391,8 @@ async def create_response(
         )
         if not tools_disabled:
             tools_for_template = append_kv_lookup_tool(
-                tools_for_template, enabled=kv_cfg.enabled
+                tools_for_template,
+                enabled=kv_cfg.enabled and has_kv_stubs(messages),
             )
 
         # Handle text.format (structured output)

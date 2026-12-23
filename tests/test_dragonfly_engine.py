@@ -1379,3 +1379,29 @@ def test_canonicalize_budget_gate_skips_rolling_deflation_below_threshold(
         assert above.messages[4]["content"] == mod_3
     finally:
         index.close()
+
+
+def test_has_kv_stubs_gates_kv_lookup_tool_injection():
+    from omlx.cache.kv_index_runtime import append_kv_lookup_tool, has_kv_stubs
+
+    plain = [{"role": "user", "content": "Draw an SVG portrait."}]
+    assert has_kv_stubs(plain) is False
+    assert append_kv_lookup_tool(None, enabled=has_kv_stubs(plain)) is None
+
+    with_stub = [
+        {"role": "tool", "content": "[kv:sha256:abc123 | eval | 3000t]"},
+    ]
+    assert has_kv_stubs(with_stub) is True
+    tools = append_kv_lookup_tool(None, enabled=has_kv_stubs(with_stub))
+    assert tools is not None
+    assert tools[0]["function"]["name"] == "kv_lookup"
+
+    with_tr_stub = [
+        {
+            "role": "assistant",
+            "tool_responses": [
+                {"name": "read_file", "response": "[kv:sha256:def456 | foo | 1000t]"}
+            ],
+        }
+    ]
+    assert has_kv_stubs(with_tr_stub) is True

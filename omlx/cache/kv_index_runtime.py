@@ -265,6 +265,39 @@ def kv_lookup_tool_schema() -> dict[str, object]:
     }
 
 
+def has_kv_stubs(messages: Sequence[dict] | None) -> bool:
+    """Return True if any message or tool response contains a ``[kv:`` stub marker."""
+    if not messages:
+        return False
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str) and "[kv:" in content:
+            return True
+        if isinstance(content, list):
+            for part in content:
+                if (
+                    isinstance(part, dict)
+                    and isinstance(part.get("text"), str)
+                    and "[kv:" in part["text"]
+                ):
+                    return True
+        tool_responses = msg.get("tool_responses")
+        if isinstance(tool_responses, list):
+            for item in tool_responses:
+                if not isinstance(item, dict) or "response" not in item:
+                    continue
+                resp = item["response"]
+                if isinstance(resp, str) and "[kv:" in resp:
+                    return True
+                if isinstance(resp, (dict, list)) and "[kv:" in json.dumps(
+                    resp, ensure_ascii=False
+                ):
+                    return True
+    return False
+
+
 def append_kv_lookup_tool(
     tools: list[dict] | None, *, enabled: bool
 ) -> list[dict] | None:
