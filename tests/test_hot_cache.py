@@ -6,16 +6,18 @@ import threading
 import time
 from pathlib import Path
 from typing import List
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from omlx.cache.paged_cache import PagedCacheManager
 from omlx.cache.paged_ssd_cache import (
     PagedSSDBlockMetadata,
     PagedSSDCacheManager,
     SharedHotCacheBudget,
     _extract_tensor_bytes,
 )
+from omlx.cache.prefix_cache import BlockAwarePrefixCache
 
 try:
     import mlx.core as mx
@@ -760,6 +762,120 @@ class TestHotCacheByteAccounting:
         assert budget.put(owner, b"d", 1, b"c") == [(owner, b"d")]
         assert budget.put(owner, b"e", 1, b"d") == [(owner, b"e")]
         assert budget.put(owner, b"x", 1) == [(owner, b"c")]
+
+    def test_two_tier_prefix_chain_evicts_tail_and_syncs_paged_cache(self, tmp_path):
+        block_size = 4
+        heads, head_dim = 4, 32
+
+        def make_cache_data(seq_len: int):
+            return [
+                {
+                    "state": (
+                        mx.zeros((1, heads, seq_len, head_dim)),
+                        mx.zeros((1, heads, seq_len, head_dim)),
+                    ),
+                    "cache_type": "KVCache",
+                    "class_name": "KVCache",
+                    "meta_state": (seq_len,),
+                }
+                for _ in range(2)
+            ]
+
+        probe = PagedSSDCacheManager(
+            cache_dir=tmp_path / "probe_ssd",
+            max_size_bytes=10 * 1024**2,
+            hot_cache_max_bytes=10 * 1024**2,
+        )
+        try:
+            probe_hash = b"probe_two_tier_block"
+            assert probe.save_block(
+                block_hash=probe_hash,
+                cache_data=[
+                    (
+                        mx.zeros((1, heads, block_size, head_dim)),
+                        mx.zeros((1, heads, block_size, head_dim)),
+                    )
+                    for _ in range(2)
+                ],
+                token_count=block_size,
+                model_name="test-model",
+                layer_cache_types=["KVCache", "KVCache"],
+                layer_meta_states=[(20,), (20,)],
+            )
+            hot_entry = probe._hot_cache[probe_hash]
+            hot_entry_size = probe._hot_cache_entry_size(hot_entry)
+            estimated_ssd_size = hot_entry["block_metadata"].file_size
+            probe.clear_hot_cache()
+            assert probe.wait_for_pending_writes(5.0)
+            ssd_file_size = probe._index.get(probe_hash).file_path.stat().st_size
+            ssd_block_cap = max(ssd_file_size, estimated_ssd_size)
+        finally:
+            probe.close()
+
+        budget = SharedHotCacheBudget(hot_entry_size * 2 + 64)
+        ssd = PagedSSDCacheManager(
+            cache_dir=tmp_path / "two_tier_ssd",
+            max_size_bytes=ssd_block_cap * 3 + 64,
+            hot_cache_max_bytes=budget.max_bytes,
+            hot_cache_budget=budget,
+        )
+        paged_cache = PagedCacheManager(
+            block_size=block_size,
+            max_blocks=64,
+            model_name="test-model",
+        )
+        paged_cache.set_paged_ssd_cache_manager(ssd)
+        model = MagicMock()
+        model.layers = [MagicMock(), MagicMock()]
+        prefix_cache = BlockAwarePrefixCache(model, paged_cache, ssd)
+
+        try:
+            tokens_a = list(range(100, 132))
+            tokens_b = list(range(200, 224))
+
+            # Turn 1: fill combined capacity (2 hot + 3 SSD = 5 blocks, 20 tokens).
+            stored_1 = prefix_cache.store_cache("req-a1", tokens_a[:20], make_cache_data(20))
+            assert stored_1 is not None and stored_1.num_tokens == 20
+            paged_cache.release_for_eviction(stored_1.block_ids)
+            assert ssd.wait_for_pending_writes(5.0)
+
+            # Turn 2: extend past combined capacity (28 tokens, 7 blocks).
+            table_2, rem_2 = prefix_cache.fetch_cache("req-a2", tokens_a[:28])
+            assert table_2 is not None and table_2.num_tokens == 20
+            assert rem_2 == tokens_a[20:28]
+            assert prefix_cache.reconstruct_cache(table_2) is not None
+            assert table_2.num_tokens == 20
+            stored_2 = prefix_cache.store_cache("req-a2", tokens_a[:28], make_cache_data(28))
+            assert stored_2 is not None
+            paged_cache.release_for_eviction(stored_2.block_ids)
+            assert ssd.wait_for_pending_writes(5.0)
+
+            # Turn 3: all 5 prefix blocks (20 tokens) must still restore intact.
+            table_3, rem_3 = prefix_cache.fetch_cache("req-a3", tokens_a[:32])
+            assert table_3 is not None
+            assert table_3.num_tokens == 20
+            assert rem_3 == tokens_a[20:32]
+            assert prefix_cache.reconstruct_cache(table_3) is not None
+            assert table_3.num_tokens == 20
+            paged_cache.release_for_eviction(table_3.block_ids)
+
+            # Second conversation replaces all 5 blocks; A must leave no stale hashes.
+            stored_b = prefix_cache.store_cache("req-b1", tokens_b[:20], make_cache_data(20))
+            assert stored_b is not None and stored_b.num_tokens == 20
+            paged_cache.release_for_eviction(stored_b.block_ids)
+            assert ssd.wait_for_pending_writes(5.0)
+
+            table_b2, rem_b2 = prefix_cache.fetch_cache("req-b2", tokens_b[:24])
+            assert table_b2 is not None and table_b2.num_tokens == 20
+            assert rem_b2 == tokens_b[20:24]
+            assert prefix_cache.reconstruct_cache(table_b2) is not None
+            assert table_b2.num_tokens == 20
+            paged_cache.release_for_eviction(table_b2.block_ids)
+
+            table_a4, _ = prefix_cache.fetch_cache("req-a4", tokens_a[:32])
+            assert table_a4 is None or table_a4.num_tokens == 0
+        finally:
+            ssd.close()
 
     def test_shared_budget_shrink_respects_lru_and_protected_hashes(self, tmp_path):
         """Pressure shrink should skip protected active-request chains."""

@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, NewType, Optional, Tuple
 
 from .interface import CacheManager
+from .paged_ssd_cache import PagedSSDCacheManager
 from .stats import BaseCacheStats, PagedCacheStats
 
 logger = logging.getLogger(__name__)
@@ -598,7 +599,15 @@ class PagedCacheManager(CacheManager):
         Args:
             paged_ssd_cache_manager: PagedSSDCacheManager instance
         """
+        if isinstance(self._paged_ssd_cache_manager, PagedSSDCacheManager):
+            self._paged_ssd_cache_manager.unregister_eviction_listener(
+                self.drop_cached_block_hash
+            )
         self._paged_ssd_cache_manager = paged_ssd_cache_manager
+        if isinstance(paged_ssd_cache_manager, PagedSSDCacheManager):
+            paged_ssd_cache_manager.register_eviction_listener(
+                self.drop_cached_block_hash
+            )
         logger.info("paged SSD cache manager connected to PagedCacheManager")
 
     # =========================================================================
@@ -761,6 +770,16 @@ class PagedCacheManager(CacheManager):
 
         return False
 
+    def drop_cached_block_hash(self, block_hash: BlockHash) -> bool:
+        """Drop a cached block association when backing storage evicts it."""
+        with self._lock:
+            block = self.cached_block_hash_to_block.get_block(block_hash)
+            if block is None:
+                return False
+            if block.ref_count <= 0:
+                return self.free_block(block.block_id)
+            return self._maybe_evict_cached_block(block)
+
     def free_block(self, block_id: int) -> bool:
         """
         Free a cache block (decrements ref_count, frees if 0).
@@ -902,6 +921,10 @@ class PagedCacheManager(CacheManager):
                     continue
 
                 if block.ref_count > 0:
+                    if block.ref_count == 1 and block.block_hash is None:
+                        self.free_block(block_id)
+                        released += 1
+                        continue
                     block.ref_count -= 1
                     released += 1
 
