@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="520" viewBox="0 0 960 520" role="img" aria-label="Experiments 1 and 2: Speculative Decoding Results">
+  <title>Experiments 1 and 2: Speculative Decoding Results</title>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { fill: #ececef; font-size: 18px; font-weight: 700; }
+      .sub { fill: #9a9aa2; font-size: 11.5px; }
+      .sec { fill: #ececef; font-size: 13px; font-weight: 700; }
+      .item-t { fill: #ececef; font-size: 11.5px; font-weight: 600; }
+      .item-s { fill: #9a9aa2; font-size: 10px; }
+      .kpi-lbl { fill: #9a9aa2; font-size: 9.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+      .kpi-val { font-size: 19px; font-weight: 800; }
+      .kpi-sub { fill: #9a9aa2; font-size: 9.5px; }
+      .axis { fill: #9a9aa2; font-size: 9.5px; }
+      .legend { fill: #ececef; font-size: 10px; font-weight: 500; }
+      .grid { stroke: #2c2c31; stroke-width: 1; stroke-dasharray: 3 3; }
+      .badge-txt { font-size: 9.5px; font-weight: 700; }
+    </style>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+    </marker>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowOrange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb923c"/>
+    </marker>
+  </defs>
+  <rect width="960" height="520" rx="16" fill="#121214"/>
+  <rect x="1" y="1" width="958" height="518" rx="15" fill="none" stroke="#2c2c31" stroke-width="1.5"/>
+
+  <circle cx="32" cy="34" r="5" fill="#fb923c"/>
+  <text x="46" y="39" class="title">Experiments 1 &amp; 2 — Dynamic Repo N-Gram &amp; Post-Compaction Draft</text>
+  <rect x="784" y="22" width="148" height="19" rx="9.5" fill="#38bdf8" fill-opacity="0.14" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1"/><text x="858.0" y="35" text-anchor="middle" fill="#38bdf8" class="badge-txt">M2 MAX · QWEN4 + DFLASH2</text>
+  <text x="32" y="59" class="sub">Measured on Qwen4-35B-A3B-oQ4e-mtp + DFlash2 (block=8, depth=7). Strong on exact code reuse; mixed vs neural drafting on prose turns.</text>
+
+  <rect x="28" y="78" width="448" height="416" rx="12" fill="#1c1c1f" stroke="#2c2c31"/>
+  <text x="44" y="102" class="sec">1. Dynamic Repo 3..8-Gram (min_block=7)</text>
+  <rect x="334" y="88" width="128" height="19" rx="9.5" fill="#fb923c" fill-opacity="0.14" stroke="#fb923c" stroke-opacity="0.45" stroke-width="1"/><text x="398.0" y="101" text-anchor="middle" fill="#fb923c" class="badge-txt">MIXED / SITUATIONAL</text>
+  <text x="44" y="119" class="item-s">Decode speed (TPS) — exact code reuse vs mixed DeepSWE turns</text>
+<line x1="68" x2="454" y1="304.0" y2="304.0" stroke="#2c2c31" stroke-width="1.5"/><text x="62" y="307.5" text-anchor="end" class="axis mono">0</text><line x1="68" x2="454" y1="266.0" y2="266.0" class="grid"/><text x="62" y="269.5" text-anchor="end" class="axis mono">30</text><line x1="68" x2="454" y1="228.0" y2="228.0" class="grid"/><text x="62" y="231.5" text-anchor="end" class="axis mono">60</text><line x1="68" x2="454" y1="190.0" y2="190.0" class="grid"/><text x="62" y="193.5" text-anchor="end" class="axis mono">90</text><line x1="68" x2="454" y1="152.0" y2="152.0" class="grid"/><text x="62" y="155.5" text-anchor="end" class="axis mono">120</text>
+  <rect x="44" y="129" width="9" height="9" rx="2" fill="#64748b"/>
+  <text x="57" y="137" class="item-s">Baseline / Stock</text>
+  <rect x="148" y="129" width="9" height="9" rx="2" fill="#f87171"/>
+  <text x="161" y="137" class="item-s">Fixed-Wide 3..8g</text>
+  <rect x="256" y="129" width="9" height="9" rx="2" fill="#4ade80"/>
+  <text x="269" y="137" class="item-s">Adaptive (b&gt;=7)</text>
+  <rect x="366" y="129" width="9" height="9" rx="2" fill="#38bdf8"/>
+  <text x="379" y="137" class="item-s">Adaptive Idx</text>
+<rect x="92.8" y="210.1" width="23" height="93.9" rx="3" fill="#64748b" fill-opacity="0.9"/><text x="104.3" y="206.1" text-anchor="middle" fill="#ececef" font-size="8.5" font-weight="700" class="mono">74</text><rect x="120.8" y="221.2" width="23" height="82.8" rx="3" fill="#f87171" fill-opacity="0.9"/><text x="132.3" y="217.2" text-anchor="middle" fill="#ececef" font-size="8.5" font-weight="700" class="mono">65</text><rect x="148.8" y="198.2" width="23" height="105.8" rx="3" fill="#4ade80" fill-opacity="0.9"/><text x="160.3" y="194.2" text-anchor="middle" fill="#ececef" font-size="8.5" font-weight="700" class="mono">84</text><text x="132.3" y="318" text-anchor="middle" fill="#ececef" font-size="9.5" font-weight="600">Code Turn 1</text><text x="132.3" y="330" text-anchor="middle" class="axis">micro-bench</text><rect x="221.5" y="186.4" width="23" height="117.6" rx="3" fill="#64748b" fill-opacity="0.9"/><text x="233.0" y="182.4" text-anchor="middle" fill="#ececef" font-size="8.5" font-weight="700" class="mono">93</text><rect x="249.5" y="174.5" width="23" height="129.5" rx="3" fill="#f87171" fill-opacity="0.9"/><text x="261.0" y="170.5" text-anchor="middle" fill="#ececef" font-size="8.5" font-weight="700" class="mono">102</text><rect x="277.5" y="168.5" width="23" height="135.5" rx="3" fill="#4ade80" fill-opacity="0.9"/><text x="289.0" y="164.5" text-anchor="middle" fill="#ececef" font-size="8.5" font-weight="700" class="mono">107</text><text x="261.0" y="318" text-anchor="middle" fill="#ececef" font-size="9.5" font-weight="600">Code Turn 2</text><text x="261.0" y="330" text-anchor="middle" class="axis">75.6% accept</text><rect x="342.2" y="218.2" width="20" height="85.8" rx="3" fill="#64748b" fill-opacity="0.9"/><text x="352.2" y="214.2" text-anchor="middle" fill="#ececef" font-size="8.5" font-weight="700" class="mono">68</text><rect x="367.2" y="249.1" width="20" height="54.9" rx="3" fill="#f87171" fill-opacity="0.9"/><text x="377.2" y="245.1" text-anchor="middle" fill="#ececef" font-size="8.5" font-weight="700" class="mono">43</text><rect x="392.2" y="222.1" width="20" height="81.9" rx="3" fill="#4ade80" fill-opacity="0.9"/><text x="402.2" y="218.1" text-anchor="middle" fill="#ececef" font-size="8.5" font-weight="700" class="mono">65</text><rect x="417.2" y="224.0" width="20" height="80.0" rx="3" fill="#38bdf8" fill-opacity="0.9"/><text x="427.2" y="220.0" text-anchor="middle" fill="#ececef" font-size="8.5" font-weight="700" class="mono">63</text><text x="389.7" y="318" text-anchor="middle" fill="#ececef" font-size="9.5" font-weight="600">DeepSWE</text><text x="389.7" y="330" text-anchor="middle" class="axis">3-stage mixed</text>
+  <rect x="44" y="346" width="134" height="58" rx="8" fill="#242429" stroke="#2c2c31"/>
+  <text x="54" y="363" class="kpi-lbl">Code Reuse T2</text>
+  <text x="54" y="384" fill="#4ade80" font-size="16" font-weight="800" class="mono">+15.2%</text>
+  <text x="54" y="397" class="kpi-sub">107.0 vs 92.9 TPS</text>
+
+  <rect x="186" y="346" width="134" height="58" rx="8" fill="#242429" stroke="#2c2c31"/>
+  <text x="196" y="363" class="kpi-lbl">DeepSWE Agent</text>
+  <text x="196" y="384" fill="#38bdf8" font-size="16" font-weight="800" class="mono">1/3 vs 0/3</text>
+  <text x="196" y="397" fill="#9a9aa2" font-size="9">-22% calls · -4.5% wall</text>
+
+  <rect x="328" y="346" width="132" height="58" rx="8" fill="#242429" stroke="#fb923c" stroke-opacity="0.45"/>
+  <text x="338" y="363" class="kpi-lbl">Mixed-Turn TPS</text>
+  <text x="338" y="383" fill="#fb923c" font-size="13.5" font-weight="800" class="mono">-4.6% / -6.8%</text>
+  <text x="338" y="397" class="kpi-sub">vs DFlash2 (67.8 TPS)</text>
+
+  <rect x="44" y="414" width="416" height="66" rx="8" fill="#121214" stroke="#2c2c31"/>
+  <text x="56" y="431" fill="#fb923c" font-size="10" font-weight="700">Honest Caveats (Why it trails DFlash2 on prose turns)</text>
+  <text x="56" y="446" class="item-s">- min_block=7 killed 100% of noisy 3..4g drafts (+45.7% vs naive 43.4 TPS),</text>
+  <text x="56" y="459" class="item-s">  yet ~39% N-gram accept still trails neural DFlash2 on mixed editing.</text>
+  <text x="56" y="472" class="item-s">- Turn-1 TTFT: 13.4s Fresh / 6.4s Idx (2.9s T2..N). Prewarm: 29.6k Py, 0 Go.</text>
+
+  <rect x="488" y="78" width="444" height="416" rx="12" fill="#1c1c1f" stroke="#2c2c31"/>
+  <text x="504" y="102" class="sec">2. Post-Compaction Draft (session_suffix)</text>
+  <rect x="790" y="88" width="126" height="19" rx="9.5" fill="#fb923c" fill-opacity="0.14" stroke="#fb923c" stroke-opacity="0.45" stroke-width="1"/><text x="853.0" y="101" text-anchor="middle" fill="#fb923c" class="badge-txt">3/20 HIT · FLAT ALL</text>
+  <text x="504" y="119" class="item-s">Tokens / verify cycle across 20 real .pi compaction traces (JD-548)</text>
+
+  <rect x="504" y="129" width="9" height="9" rx="2" fill="#64748b"/>
+  <text x="517" y="137" class="item-s">Off (baseline)</text>
+  <rect x="598" y="129" width="9" height="9" rx="2" fill="#818cf8"/>
+  <text x="611" y="137" class="item-s">On (no ss hit)</text>
+  <rect x="692" y="129" width="9" height="9" rx="2" fill="#4ade80"/>
+  <text x="705" y="137" class="item-s">On (ss fired: #10, #17, #19)</text>
+<line x1="524" x2="916" y1="306.0" y2="306.0" stroke="#2c2c31" stroke-width="1.5"/><text x="518" y="309.5" text-anchor="end" class="axis mono">0</text><line x1="524" x2="916" y1="266.5" y2="266.5" class="grid"/><text x="518" y="270.0" text-anchor="end" class="axis mono">1</text><line x1="524" x2="916" y1="227.1" y2="227.1" class="grid"/><text x="518" y="230.6" text-anchor="end" class="axis mono">2</text><line x1="524" x2="916" y1="187.6" y2="187.6" class="grid"/><text x="518" y="191.1" text-anchor="end" class="axis mono">3</text><rect x="526.5" y="214.5" width="6.6" height="91.5" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="534.5" y="214.5" width="6.6" height="91.5" rx="1.5" fill="#818cf8"/><text x="533.0" y="319" text-anchor="middle" fill="#9a9aa2" font-size="7.5" font-weight="400" class="mono">01*</text><rect x="546.1" y="217.0" width="6.6" height="89.0" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="554.1" y="218.3" width="6.6" height="87.7" rx="1.5" fill="#818cf8"/><rect x="565.7" y="306.0" width="6.6" height="0.0" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="573.8" y="306.0" width="6.6" height="0.0" rx="1.5" fill="#818cf8"/><text x="572.2" y="319" text-anchor="middle" fill="#9a9aa2" font-size="7.5" font-weight="400" class="mono">03*</text><rect x="585.3" y="205.7" width="6.6" height="100.3" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="593.3" y="205.7" width="6.6" height="100.3" rx="1.5" fill="#818cf8"/><rect x="604.9" y="217.0" width="6.6" height="89.0" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="612.9" y="218.3" width="6.6" height="87.7" rx="1.5" fill="#818cf8"/><text x="611.4" y="319" text-anchor="middle" fill="#9a9aa2" font-size="7.5" font-weight="400" class="mono">05</text><rect x="624.5" y="233.4" width="6.6" height="72.6" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="632.5" y="228.0" width="6.6" height="78.0" rx="1.5" fill="#818cf8"/><rect x="644.1" y="204.1" width="6.6" height="101.9" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="652.1" y="200.7" width="6.6" height="105.3" rx="1.5" fill="#818cf8"/><text x="650.6" y="319" text-anchor="middle" fill="#9a9aa2" font-size="7.5" font-weight="400" class="mono">07</text><rect x="663.7" y="208.3" width="6.6" height="97.7" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="671.8" y="208.3" width="6.6" height="97.7" rx="1.5" fill="#818cf8"/><rect x="683.3" y="220.7" width="6.6" height="85.3" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="691.3" y="217.0" width="6.6" height="89.0" rx="1.5" fill="#818cf8"/><text x="689.8" y="319" text-anchor="middle" fill="#9a9aa2" font-size="7.5" font-weight="400" class="mono">09</text><rect x="702.9" y="233.4" width="6.6" height="72.6" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="710.9" y="229.0" width="6.6" height="77.0" rx="1.5" fill="#4ade80"/><text x="709.4" y="319" text-anchor="middle" fill="#4ade80" font-size="7.5" font-weight="700" class="mono">10</text><text x="709.4" y="225.0" text-anchor="middle" fill="#4ade80" font-size="7.5" font-weight="700" class="mono">+6.1</text><rect x="722.5" y="197.1" width="6.6" height="108.9" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="730.5" y="189.0" width="6.6" height="117.0" rx="1.5" fill="#818cf8"/><text x="729.0" y="319" text-anchor="middle" fill="#9a9aa2" font-size="7.5" font-weight="400" class="mono">11</text><rect x="742.1" y="234.2" width="6.6" height="71.8" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="750.1" y="239.6" width="6.6" height="66.4" rx="1.5" fill="#818cf8"/><rect x="761.7" y="235.0" width="6.6" height="71.0" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="769.8" y="207.3" width="6.6" height="98.7" rx="1.5" fill="#818cf8"/><text x="768.2" y="319" text-anchor="middle" fill="#9a9aa2" font-size="7.5" font-weight="400" class="mono">13</text><rect x="781.3" y="240.6" width="6.6" height="65.4" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="789.3" y="241.4" width="6.6" height="64.6" rx="1.5" fill="#818cf8"/><rect x="800.9" y="239.5" width="6.6" height="66.5" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="809.0" y="240.2" width="6.6" height="65.8" rx="1.5" fill="#818cf8"/><text x="807.5" y="319" text-anchor="middle" fill="#9a9aa2" font-size="7.5" font-weight="400" class="mono">15</text><rect x="820.5" y="231.7" width="6.6" height="74.3" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="828.5" y="229.9" width="6.6" height="76.1" rx="1.5" fill="#818cf8"/><rect x="840.1" y="175.0" width="6.6" height="131.0" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="848.1" y="172.0" width="6.6" height="134.0" rx="1.5" fill="#4ade80"/><text x="846.6" y="319" text-anchor="middle" fill="#4ade80" font-size="7.5" font-weight="700" class="mono">17</text><text x="846.6" y="168.0" text-anchor="middle" fill="#4ade80" font-size="7.5" font-weight="700" class="mono">+.35</text><rect x="859.7" y="207.3" width="6.6" height="98.7" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="867.8" y="207.3" width="6.6" height="98.7" rx="1.5" fill="#818cf8"/><rect x="879.3" y="216.4" width="6.6" height="89.6" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="887.3" y="212.4" width="6.6" height="93.6" rx="1.5" fill="#4ade80"/><text x="885.8" y="319" text-anchor="middle" fill="#4ade80" font-size="7.5" font-weight="700" class="mono">19</text><text x="885.8" y="208.4" text-anchor="middle" fill="#4ade80" font-size="7.5" font-weight="700" class="mono">+2.0</text><rect x="898.9" y="210.8" width="6.6" height="95.2" rx="1.5" fill="#64748b" fill-opacity="0.72"/><rect x="907.0" y="208.6" width="6.6" height="97.4" rx="1.5" fill="#818cf8"/><text x="504" y="335" fill="#9a9aa2" font-size="9">* #1 cold warmup (40.2-&gt;75.2 TPS); #3 EOS; #13 context_copy (ss=0).</text>
+  <rect x="504" y="346" width="134" height="58" rx="8" fill="#242429" stroke="#2c2c31"/>
+  <text x="514" y="363" class="kpi-lbl">When Hit (3/20)</text>
+  <text x="514" y="384" fill="#4ade80" font-size="16" font-weight="800" class="mono">+2.814</text>
+  <text x="514" y="397" fill="#9a9aa2" font-size="9">vs MTP (+2.98 live E2E)</text>
+
+  <rect x="646" y="346" width="134" height="58" rx="8" fill="#242429" stroke="#fb923c" stroke-opacity="0.45"/>
+  <text x="656" y="363" class="kpi-lbl">All-20 Mean</text>
+  <text x="656" y="384" fill="#fb923c" font-size="16" font-weight="800" class="mono">+0.068</text>
+  <text x="656" y="397" class="kpi-sub">Steady TPS: 60.8 -&gt; 60.5</text>
+
+  <rect x="788" y="346" width="128" height="58" rx="8" fill="#242429" stroke="#2c2c31"/>
+  <text x="798" y="363" class="kpi-lbl">RAM / Parity</text>
+  <text x="798" y="384" fill="#38bdf8" font-size="16" font-weight="800" class="mono">8.52 MiB</text>
+  <text x="798" y="397" class="kpi-sub">20/20 greedy · 0 SSD wr</text>
+
+  <rect x="504" y="414" width="412" height="66" rx="8" fill="#121214" stroke="#2c2c31"/>
+  <text x="516" y="431" fill="#fb923c" font-size="10" font-weight="700">Honest Caveats (Low Trigger Rate on Prose Summaries)</text>
+  <text x="516" y="446" class="item-s">- Only 3/20 traces fired (6/898 lookups, 18 acc) because _ENTER_MATCH=12</text>
+  <text x="516" y="459" class="item-s">  rarely triggers on summary-only prompts; median lat -0.26% (n=18).</text>
+  <text x="516" y="472" class="item-s">- Gemma-4-12B VLM bypasses ContextCopy; Tier 2 LoRA remains gated off.</text>
+</svg>
