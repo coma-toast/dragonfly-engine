@@ -295,6 +295,12 @@ class BlockAwarePrefixCache(CacheManager):
         self.model_key = id(model)
         self.paged_cache = paged_cache_manager
         self.paged_ssd_cache = paged_ssd_cache_manager
+        if isinstance(self.paged_cache, PagedCacheManager) and isinstance(
+            paged_ssd_cache_manager, PagedSSDCacheManager
+        ):
+            paged_ssd_cache_manager.register_eviction_listener(
+                self.paged_cache.drop_cached_block_hash
+            )
         self.block_size = paged_cache_manager.block_size
         self._gdn_ssd_split_enabled = bool(gdn_ssd_split_enabled)
         self._gdn_split_fallback_reported = False
@@ -659,7 +665,19 @@ class BlockAwarePrefixCache(CacheManager):
         Args:
             paged_ssd_cache_manager: The PagedSSDCacheManager instance.
         """
+        if isinstance(self.paged_cache, PagedCacheManager) and isinstance(
+            self.paged_ssd_cache, PagedSSDCacheManager
+        ):
+            self.paged_ssd_cache.unregister_eviction_listener(
+                self.paged_cache.drop_cached_block_hash
+            )
         self.paged_ssd_cache = paged_ssd_cache_manager
+        if isinstance(self.paged_cache, PagedCacheManager) and isinstance(
+            paged_ssd_cache_manager, PagedSSDCacheManager
+        ):
+            paged_ssd_cache_manager.register_eviction_listener(
+                self.paged_cache.drop_cached_block_hash
+            )
         if paged_ssd_cache_manager is not None:
             # If the manager already knows its layer-cache signature (e.g.,
             # eager scheduler plumb-through), purge any indexed blocks left
@@ -1628,6 +1646,21 @@ class BlockAwarePrefixCache(CacheManager):
                         parent_hash=parent_hash,
                         tail_terminal=is_tail_terminal,
                     )
+                    if saved and block.block_hash is None:
+                        self.paged_cache.free_block(block.block_id)
+                        block_table.block_ids.pop()
+                        block_table.num_tokens -= len(block_tokens)
+                        if (
+                            first_new_block_idx is not None
+                            and len(block_table.block_ids) <= first_new_block_idx
+                        ):
+                            first_new_block_idx = None
+                        elif (
+                            first_new_block_idx is not None
+                            and len(block_table.block_ids) > first_new_block_idx
+                        ):
+                            tip_block_saved = True
+                        break
                     if saved:
                         if split_gdn_layout:
                             if is_exact_split_block:

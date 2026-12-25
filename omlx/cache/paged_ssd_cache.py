@@ -31,6 +31,7 @@ import time
 import uuid
 import weakref
 from collections import Counter, OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -1276,6 +1277,8 @@ class PagedSSDCacheIndex:
         """
         self._index: dict[bytes, PagedSSDBlockMetadata] = {}
         self._lru: OrderedDict[bytes, float] = OrderedDict()
+        self._children: Counter[bytes] = Counter()
+        self._rooted: dict[bytes, bool] = {}
         self._total_size: int = 0
         self._max_size: int = max_size_bytes
         self._directory = directory
@@ -1285,30 +1288,70 @@ class PagedSSDCacheIndex:
             with self._lock:
                 directory._views.add(self)
 
-    def add(self, metadata: PagedSSDBlockMetadata) -> None:
+    def _decrement_child(self, parent_hash: bytes | None) -> None:
+        if parent_hash is None or parent_hash not in self._children:
+            return
+        self._children[parent_hash] -= 1
+        if self._children[parent_hash] <= 0:
+            del self._children[parent_hash]
+
+    def add(self, metadata: PagedSSDBlockMetadata, *, rooted: bool = True) -> None:
         """
         Add a block to the index.
 
         Args:
             metadata: Block metadata to add.
+            rooted: Whether the block has an unbroken ancestor chain to root.
         """
         with self._lock:
             # Remove existing entry if present
             if metadata.block_hash in self._index:
                 old_meta = self._index[metadata.block_hash]
                 self._total_size -= old_meta.file_size
+                self._decrement_child(old_meta.parent_hash)
                 del self._lru[metadata.block_hash]
 
             self._index[metadata.block_hash] = metadata
+            self._rooted[metadata.block_hash] = rooted
             self._lru[metadata.block_hash] = metadata.last_access
+            if not rooted:
+                self._lru.move_to_end(metadata.block_hash, last=False)
+            if metadata.parent_hash is not None:
+                self._children[metadata.parent_hash] += 1
             self._total_size += metadata.file_size
             if self._directory is not None:
                 # Each index adjusts its own total from its own entry's size.
-                self._directory.add(replace(metadata))
+                self._directory.add(replace(metadata), rooted=rooted)
 
     def sort_lru_by_last_access(self) -> None:
         """Restore LRU ordering from each entry's last access timestamp."""
         with self._lock:
+            resolved: dict[bytes, bool] = {}
+
+            def is_rooted(block_hash: bytes) -> bool:
+                if block_hash in resolved:
+                    return resolved[block_hash]
+                path: list[bytes] = []
+                seen: set[bytes] = set()
+                cur: bytes | None = block_hash
+                rooted = True
+                while cur is not None:
+                    if cur in resolved:
+                        rooted = resolved[cur]
+                        break
+                    if cur in seen or cur not in self._index:
+                        rooted = False
+                        break
+                    seen.add(cur)
+                    path.append(cur)
+                    cur = self._index[cur].parent_hash
+                for item in path:
+                    resolved[item] = rooted
+                return rooted
+
+            self._rooted = {
+                block_hash: is_rooted(block_hash) for block_hash in self._index
+            }
             self._lru = OrderedDict(
                 sorted(
                     (
@@ -1316,7 +1359,10 @@ class PagedSSDCacheIndex:
                         for block_hash in self._lru
                         if block_hash in self._index
                     ),
-                    key=lambda item: item[1],
+                    key=lambda item: (
+                        0 if not self._rooted.get(item[0], True) else 1,
+                        item[1],
+                    ),
                 )
             )
 
@@ -1348,6 +1394,8 @@ class PagedSSDCacheIndex:
                 return None
 
             metadata = self._index.pop(block_hash)
+            self._rooted.pop(block_hash, None)
+            self._decrement_child(metadata.parent_hash)
             del self._lru[block_hash]
             self._total_size -= metadata.file_size
             if self._directory is not None:
@@ -1366,10 +1414,33 @@ class PagedSSDCacheIndex:
         with self._lock:
             if block_hash in self._index:
                 self._index[block_hash].touch()
-                self._lru.move_to_end(block_hash)
+                self._lru.move_to_end(
+                    block_hash, last=self._rooted.get(block_hash, True)
+                )
                 self._lru[block_hash] = self._index[block_hash].last_access
                 if self._directory is not None:
                     self._directory.touch(block_hash)
+
+    def get_rooted(self, block_hash: bytes) -> bool | None:
+        """Return whether an indexed block has an unbroken ancestor chain."""
+        with self._lock:
+            if block_hash not in self._index:
+                return None
+            return self._rooted.get(block_hash, True)
+
+    def get_eviction_candidate(self) -> PagedSSDBlockMetadata | None:
+        """Return the oldest chain-tail entry to evict next."""
+        with self._lock:
+            fallback: PagedSSDBlockMetadata | None = None
+            for block_hash in self._lru:
+                metadata = self._index.get(block_hash)
+                if metadata is None:
+                    continue
+                if block_hash not in self._children:
+                    return metadata
+                if fallback is None:
+                    fallback = metadata
+            return fallback
 
     def get_lru_entries(self, count: int) -> list[PagedSSDBlockMetadata]:
         """
@@ -1424,9 +1495,10 @@ class PagedSSDCacheIndex:
             while self._total_size > target_size and self._lru:
                 if max_count is not None and len(evicted) >= max_count:
                     break
-                # Get LRU entry (first in OrderedDict)
-                block_hash = next(iter(self._lru))
-                metadata = self.remove(block_hash)
+                candidate = self.get_eviction_candidate()
+                if candidate is None:
+                    break
+                metadata = self.remove(candidate.block_hash)
                 if metadata:
                     evicted.append(metadata)
             return evicted
@@ -1827,6 +1899,7 @@ class _SSDDirectory:
     def __init__(self, max_size_bytes: int):
         self.blocks = PagedSSDCacheIndex(max_size_bytes)
         self.gdn_sidecars = GDNCheckpointIndex(max_size_bytes)
+        self.managers: weakref.WeakSet[PagedSSDCacheManager] = weakref.WeakSet()
 
 
 _SSD_DIRECTORIES: weakref.WeakValueDictionary[Path, _SSDDirectory] = (
@@ -1943,8 +2016,11 @@ class PagedSSDCacheManager(CacheManager):
                     Path(cache_dir), self._ssd_directory
                 )
         self._directory_index = self._ssd_directory.blocks
+        self._ssd_directory.managers.add(self)
         # Blocks this manager can read; a view of ``_directory_index``.
         self._index = PagedSSDCacheIndex(max_size_bytes, self._directory_index)
+        self._eviction_listeners: list[Callable[[bytes], object]] = []
+        self._eviction_listeners_lock = threading.Lock()
         # Durable GDN checkpoints are kept in a separate namespace and never
         # promoted into the raw-byte hot cache.  They still consume the same
         # shared SSD budget as the main block index.
@@ -2146,6 +2222,68 @@ class PagedSSDCacheManager(CacheManager):
             return self._hot_cache_budget.remaining_bytes
         return max(0, self._hot_cache_max_bytes - self._hot_cache_total_bytes)
 
+    def register_eviction_listener(
+        self, listener: Callable[[bytes], object]
+    ) -> None:
+        """Register a callback invoked after a block is evicted from all tiers."""
+        with self._eviction_listeners_lock:
+            if listener not in self._eviction_listeners:
+                self._eviction_listeners.append(listener)
+
+    def unregister_eviction_listener(
+        self, listener: Callable[[bytes], object]
+    ) -> None:
+        """Unregister a previously registered eviction callback."""
+        with self._eviction_listeners_lock:
+            if listener in self._eviction_listeners:
+                self._eviction_listeners.remove(listener)
+
+    # Call only with no storage or budget locks held (PagedCacheManager._lock -> storage locks).
+    def _notify_block_evicted(self, block_hash: bytes) -> None:
+        with self._eviction_listeners_lock:
+            listeners = list(self._eviction_listeners)
+        for listener in listeners:
+            listener(block_hash)
+
+    def _notify_directory_eviction(
+        self, block_hash: bytes, *, mark_hot_dirty: bool = True
+    ) -> None:
+        managers = (
+            list(self._ssd_directory.managers)
+            if self._ssd_directory is not None
+            else [self]
+        )
+        for mgr in managers:
+            if mark_hot_dirty:
+                with mgr._hot_cache_lock:
+                    hot_entry = mgr._hot_cache.get(block_hash)
+                    if hot_entry is not None and not hot_entry.get("staging"):
+                        hot_entry["dirty"] = True
+            if not mgr.has_block(block_hash):
+                mgr._notify_block_evicted(block_hash)
+
+    def _is_parent_rooted(self, parent_hash: bytes | None) -> bool:
+        cur = parent_hash
+        seen: set[bytes] = set()
+        while cur is not None:
+            if cur in seen:
+                return False
+            seen.add(cur)
+            indexed_rooted = self._index.get_rooted(cur)
+            if indexed_rooted is not None:
+                return indexed_rooted
+            next_entry = None
+            with self._hot_cache_lock:
+                next_entry = self._hot_cache.get(cur)
+            if next_entry is None:
+                with self._pending_write_hashes_lock:
+                    next_entry = self._pending_write_buffers.get(cur)
+            if next_entry is None:
+                return False
+            meta = next_entry.get("block_metadata")
+            cur = meta.parent_hash if isinstance(meta, PagedSSDBlockMetadata) else None
+        return True
+
     def _handle_hot_cache_eviction(self, block_hash: bytes, entry: dict) -> None:
         self._stats["hot_cache_evictions"] += 1
         if entry.get("staging"):
@@ -2155,8 +2293,13 @@ class PagedSSDCacheManager(CacheManager):
                 "Evicted clean hot cache block %s; SSD copy already exists",
                 block_hash.hex()[:16],
             )
+            if not self.has_block(block_hash):
+                self._notify_block_evicted(block_hash)
             return
-        self._enqueue_ssd_write(block_hash, entry)
+        if not self._enqueue_ssd_write(block_hash, entry) and not self.has_block(
+            block_hash
+        ):
+            self._notify_block_evicted(block_hash)
 
     def _hot_cache_put(self, block_hash: bytes, entry: dict) -> None:
         """Add entry to hot cache, evicting LRU entries if capacity exceeded.
@@ -2247,10 +2390,21 @@ class PagedSSDCacheManager(CacheManager):
             self._pending_write_buffers[block_hash] = entry
             self._pending_write_hashes.add(block_hash)
 
-        # 2. Index second — makes the block discoverable in has_block/contains.
+        # 2. Index before enforcing so chain-tail eviction sees parent links.
+        evicted_self = False
         if not self._index.contains(block_hash):
-            self._enforce_size_limit_for_new_block(blk_meta.file_size)
-            self._index.add(blk_meta)
+            rooted = self._is_parent_rooted(blk_meta.parent_hash)
+            self._index.add(blk_meta, rooted=rooted)
+            self._enforce_size_limit_for_new_block(0, keep_sole_block=block_hash)
+            if not self._index.contains(block_hash):
+                evicted_self = True
+        if evicted_self:
+            with self._pending_write_hashes_lock:
+                if self._pending_write_buffers.get(block_hash) is entry:
+                    del self._pending_write_buffers[block_hash]
+                    self._pending_write_hashes.discard(block_hash)
+            self._notify_directory_eviction(block_hash)
+            return False
 
         # 3. Queue third — enqueue for background writer.
         try:
@@ -4025,13 +4179,7 @@ class PagedSSDCacheManager(CacheManager):
                     )
                 return ok
 
-            # Evict LRU blocks to make room for the new block. Done here
-            # (post-tensor-build) so the actual block size is known and the
-            # cache doesn't oscillate around the configured limit.
-            self._enforce_size_limit_for_new_block(estimated_size)
-
-            # SSD path: add to index for SSD file tracking
-            self._index.add(block_metadata)
+            rooted = self._is_parent_rooted(block_metadata.parent_hash)
 
             # Hot cache disabled: use temporary buffer + immediate SSD write
             cache_entry["staging"] = True
@@ -4042,6 +4190,21 @@ class PagedSSDCacheManager(CacheManager):
             with self._pending_write_hashes_lock:
                 self._pending_write_hashes.add(block_hash)
                 self._pending_write_buffers[block_hash] = cache_entry
+
+            # Index before enforcing so chain-tail eviction sees parent links.
+            self._index.add(block_metadata, rooted=rooted)
+            self._enforce_size_limit_for_new_block(0, keep_sole_block=block_hash)
+            if not self._index.contains(block_hash):
+                with self._hot_cache_lock:
+                    if self._hot_cache.get(block_hash) is cache_entry:
+                        del self._hot_cache[block_hash]
+                with self._pending_write_hashes_lock:
+                    if self._pending_write_buffers.get(block_hash) is cache_entry:
+                        del self._pending_write_buffers[block_hash]
+                        self._pending_write_hashes.discard(block_hash)
+                self._notify_directory_eviction(block_hash)
+                self._stats["saves"] += 1
+                return True
 
             # Enqueue full file write for background thread. Wait on Full so
             # transient bursts (faster than the writer can drain) don't
@@ -5108,6 +5271,26 @@ class PagedSSDCacheManager(CacheManager):
 
             return removed
 
+    def _delete_block_locked(self, block_hash: bytes) -> tuple[bool, bool]:
+        hot_removed = self._hot_cache_remove(block_hash) is not None
+        with self._write_commit_lock, self._pending_write_hashes_lock:
+            pending_removed = self._pending_write_buffers.pop(block_hash, None) is not None
+            self._pending_write_hashes.discard(block_hash)
+
+        metadata = self._directory_index.remove(block_hash)
+        removed_any = hot_removed or pending_removed or metadata is not None
+        if metadata is None:
+            return False, removed_any
+
+        try:
+            if metadata.file_path.exists():
+                metadata.file_path.unlink()
+                logger.debug(f"Deleted SSD cache file: {metadata.file_path}")
+            return True, True
+        except Exception as e:
+            logger.error(f"Failed to delete SSD cache file: {e}")
+            return False, True
+
     def delete_block(self, block_hash: bytes) -> bool:
         """
         Delete a block from SSD storage.
@@ -5119,26 +5302,10 @@ class PagedSSDCacheManager(CacheManager):
             True if deleted successfully.
         """
         with self._lock:
-            # Also remove from hot cache
-            self._hot_cache_remove(block_hash)
-
-            # Also remove from pending write buffer
-            with self._write_commit_lock, self._pending_write_hashes_lock:
-                self._pending_write_buffers.pop(block_hash, None)
-                self._pending_write_hashes.discard(block_hash)
-
-            metadata = self._directory_index.remove(block_hash)
-            if metadata is None:
-                return False
-
-            try:
-                if metadata.file_path.exists():
-                    metadata.file_path.unlink()
-                    logger.debug(f"Deleted SSD cache file: {metadata.file_path}")
-                return True
-            except Exception as e:
-                logger.error(f"Failed to delete SSD cache file: {e}")
-                return False
+            deleted, removed_any = self._delete_block_locked(block_hash)
+        if removed_any:
+            self._notify_directory_eviction(block_hash, mark_hot_dirty=False)
+        return deleted
 
     # Use at most 99% of available disk space to avoid filling disk completely
     _DISK_SAFE_RATIO = 0.99
@@ -5218,21 +5385,32 @@ class PagedSSDCacheManager(CacheManager):
             if max_count is not None and len(evicted) >= max_count:
                 break
 
-            blocks = self._directory_index.get_lru_entries(1)
+            block_candidate = self._directory_index.get_eviction_candidate()
             sidecars = self._gdn_sidecar_index.get_lru_entries(1)
-            if not blocks and not sidecars:
+            if block_candidate is None and not sidecars:
                 break
 
+            block_unrooted = (
+                block_candidate is not None
+                and self._directory_index.get_rooted(block_candidate.block_hash)
+                is False
+            )
             if sidecars and (
-                not blocks or sidecars[0].last_access < blocks[0].last_access
+                block_candidate is None
+                or (
+                    not block_unrooted
+                    and sidecars[0].last_access < block_candidate.last_access
+                )
             ):
                 source_index = self._gdn_sidecar_index
                 metadata = source_index.remove_key(sidecars[0].key)
             else:
                 # Only the owner's view can serve the block again if its
                 # unlink fails, so restore through that view.
-                source_index = self._directory_index.view_of(blocks[0].block_hash)
-                metadata = source_index.remove(blocks[0].block_hash)
+                source_index = self._directory_index.view_of(
+                    block_candidate.block_hash
+                )
+                metadata = source_index.remove(block_candidate.block_hash)
             if metadata is not None:
                 evicted.append((source_index, metadata))
 
@@ -5244,6 +5422,7 @@ class PagedSSDCacheManager(CacheManager):
         *,
         max_unlinks: int | None = None,
         unbounded: bool = False,
+        keep_sole_block: bytes | None = None,
     ) -> None:
         """Enforce size limit before adding a new block.
 
@@ -5252,6 +5431,13 @@ class PagedSSDCacheManager(CacheManager):
         yet know the size at the time eviction is needed; passing the
         actual size avoids cache oscillation around the configured limit.
         """
+        if (
+            keep_sole_block is not None
+            and self._directory_index.count == 1
+            and self._gdn_sidecar_index.count == 0
+            and self._directory_index.contains(keep_sole_block)
+        ):
+            return
         effective_max = self._get_effective_max_size()
 
         # Warn when disk pressure shrinks effective limit well below configured
@@ -5359,6 +5545,8 @@ class PagedSSDCacheManager(CacheManager):
             else:
                 metadata.file_path.unlink(missing_ok=True)
             self._stats["evictions"] += 1
+            if not isinstance(metadata, GDNCheckpointMetadata):
+                self._notify_directory_eviction(metadata.block_hash)
         except OSError as e:
             restore_index = source_index or self._directory_index
             # Restore the index entry so total_size matches disk reality.
@@ -5466,11 +5654,15 @@ class PagedSSDCacheManager(CacheManager):
         Returns:
             Number of files deleted.
         """
+        removed_hashes: list[bytes] = []
         with self._lock:
             count = 0
             for block_hash in self._directory_index.get_all_hashes():
-                if self.delete_block(block_hash):
+                deleted, removed_any = self._delete_block_locked(block_hash)
+                if deleted:
                     count += 1
+                if removed_any:
+                    removed_hashes.append(block_hash)
 
             # Another manager's clear may already have deleted these files.
             with self._hot_cache_lock:
@@ -5481,6 +5673,7 @@ class PagedSSDCacheManager(CacheManager):
                 ]
             for block_hash in clean:
                 self._hot_cache_remove(block_hash)
+                removed_hashes.append(block_hash)
 
             for signature_digest, source_block_hash in list(
                 self._gdn_sidecar_index.get_all_keys()
@@ -5509,7 +5702,9 @@ class PagedSSDCacheManager(CacheManager):
                     )
 
             logger.info(f"Cleared SSD cache: deleted {count} files")
-            return count
+        for block_hash in removed_hashes:
+            self._notify_directory_eviction(block_hash, mark_hot_dirty=False)
+        return count
 
     def get_stats(self) -> PagedSSDCacheStats:
         """
@@ -5749,6 +5944,8 @@ class PagedSSDCacheManager(CacheManager):
             self._hot_cache_total_bytes = 0
         if self._hot_cache_budget is not None:
             self._hot_cache_budget.forget_owner(self)
+        if self._ssd_directory is not None:
+            self._ssd_directory.managers.discard(self)
         self._ssd_directory = None
         # A writer that outlived the join still has to commit its queue.
         if not (self._writer_thread and self._writer_thread.is_alive()):
