@@ -1,0 +1,1124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="color-scheme" content="light dark" />
+<title>Dragonfly Engine — Local Apple Silicon AI with Honest Feature Results</title>
+<meta name="description" content="Local Apple Silicon MLX inference server forked from oMLX with zero overhead. Inspect honest measured wins, downsides, and SSD wear for every feature." />
+<link rel="icon" type="image/svg+xml" href="images/dragonfly-logo.svg" />
+<script>
+  (function () {
+    try {
+      var saved = localStorage.getItem("dragonfly-landing-theme");
+      if (saved === "light" || saved === "dark") {
+        document.documentElement.setAttribute("data-theme", saved);
+      }
+    } catch (e) {}
+  })();
+</script>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f5f7f6;
+    --surface: #ffffff;
+    --surface-alt: #ebf1ef;
+    --surface-hover: #f0f5f3;
+    --ink: #111c19;
+    --ink-secondary: #394b46;
+    --ink-muted: #586c66;
+    --border: #d5dfdc;
+    --border-strong: #b6c6c1;
+
+    --pine: #142c26;
+    --pine-ink: #f0d898;
+    --teal: #1f746c;
+    --teal-soft: rgba(31, 116, 108, 0.11);
+    --gold: #c99d43;
+
+    --win-bg: #e7f6ee;
+    --win-bd: #a9dec0;
+    --win-fg: #11663b;
+
+    --warn-bg: #fef4e4;
+    --warn-bd: #f0cf93;
+    --warn-fg: #8c5106;
+
+    --fail-bg: #fdecec;
+    --fail-bd: #f2b8b5;
+    --fail-fg: #a8221a;
+
+    --info-bg: #e7f4f6;
+    --info-bd: #a7d5dc;
+    --info-fg: #125c6b;
+
+    --cmd-bg: #142c26;
+    --cmd-ink: #edf4f2;
+    --cmd-muted: #9bc5bd;
+    --cmd-bd: #285147;
+
+    --shadow-sm: 0 1px 2px rgba(17, 28, 25, 0.05);
+    --shadow-md: 0 8px 24px rgba(17, 28, 25, 0.06);
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 16px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --bg: #0b1311;
+      --surface: #121d1a;
+      --surface-alt: #172622;
+      --surface-hover: #1a2c27;
+      --ink: #edf4f1;
+      --ink-secondary: #bfd0ca;
+      --ink-muted: #8fa69f;
+      --border: #243731;
+      --border-strong: #365048;
+
+      --pine: #142c26;
+      --pine-ink: #f0d898;
+      --teal: #4cb8a8;
+      --teal-soft: rgba(76, 184, 168, 0.14);
+      --gold: #ddb968;
+
+      --win-bg: rgba(34, 197, 94, 0.14);
+      --win-bd: rgba(74, 222, 128, 0.32);
+      --win-fg: #5ce194;
+
+      --warn-bg: rgba(245, 158, 11, 0.15);
+      --warn-bd: rgba(251, 191, 36, 0.34);
+      --warn-fg: #f8c652;
+
+      --fail-bg: rgba(239, 68, 68, 0.14);
+      --fail-bd: rgba(248, 113, 113, 0.34);
+      --fail-fg: #f98585;
+
+      --info-bg: rgba(76, 184, 168, 0.15);
+      --info-bd: rgba(76, 184, 168, 0.36);
+      --info-fg: #6cd6c6;
+
+      --cmd-bg: #10221d;
+      --cmd-ink: #edf4f1;
+      --cmd-muted: #7ab8ad;
+      --cmd-bd: #2a4d43;
+
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+      --shadow-md: 0 12px 28px rgba(0, 0, 0, 0.32);
+    }
+  }
+
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0b1311;
+    --surface: #121d1a;
+    --surface-alt: #172622;
+    --surface-hover: #1a2c27;
+    --ink: #edf4f1;
+    --ink-secondary: #bfd0ca;
+    --ink-muted: #8fa69f;
+    --border: #243731;
+    --border-strong: #365048;
+
+    --pine: #142c26;
+    --pine-ink: #f0d898;
+    --teal: #4cb8a8;
+    --teal-soft: rgba(76, 184, 168, 0.14);
+    --gold: #ddb968;
+
+    --win-bg: rgba(34, 197, 94, 0.14);
+    --win-bd: rgba(74, 222, 128, 0.32);
+    --win-fg: #5ce194;
+
+    --warn-bg: rgba(245, 158, 11, 0.15);
+    --warn-bd: rgba(251, 191, 36, 0.34);
+    --warn-fg: #f8c652;
+
+    --fail-bg: rgba(239, 68, 68, 0.14);
+    --fail-bd: rgba(248, 113, 113, 0.34);
+    --fail-fg: #f98585;
+
+    --info-bg: rgba(76, 184, 168, 0.15);
+    --info-bd: rgba(76, 184, 168, 0.36);
+    --info-fg: #6cd6c6;
+
+    --cmd-bg: #10221d;
+    --cmd-ink: #edf4f1;
+    --cmd-muted: #7ab8ad;
+    --cmd-bd: #2a4d43;
+
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+    --shadow-md: 0 12px 28px rgba(0, 0, 0, 0.32);
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100%;
+    background:
+      radial-gradient(900px 360px at 85% -80px, var(--teal-soft), transparent 70%),
+      var(--bg);
+  }
+
+  a {
+    color: inherit;
+    text-decoration: none;
+  }
+
+  a:focus-visible,
+  button:focus-visible {
+    outline: 2px solid var(--teal);
+    outline-offset: 2px;
+  }
+
+  .shell {
+    max-width: 1120px;
+    margin: 0 auto;
+    padding: 14px 24px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  /* Top navigation */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-bottom: 11px;
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .brand-mark {
+    width: 32px;
+    height: 32px;
+    flex-shrink: 0;
+    display: block;
+  }
+
+  .brand-name {
+    font-size: 15.5px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+  }
+
+  .brand-meta {
+    font-size: 12px;
+    color: var(--ink-muted);
+    margin-left: 2px;
+  }
+
+  .nav-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .nav-link {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink-secondary);
+    padding: 6px 10px;
+    border-radius: 999px;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .nav-link:hover {
+    background: var(--surface-alt);
+    color: var(--ink);
+  }
+
+  .nav-btn {
+    appearance: none;
+    -webkit-appearance: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background-color: var(--surface);
+    color: var(--ink);
+    cursor: pointer;
+    box-shadow: var(--shadow-sm);
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+
+  .nav-btn:hover {
+    border-color: var(--border-strong);
+    background: var(--surface-hover);
+  }
+
+  .nav-btn svg {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+  }
+
+  /* Compact hero + install pill */
+  .hero {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.95fr);
+    gap: 18px 24px;
+    align-items: end;
+  }
+
+  .hero-title {
+    margin: 0;
+    font-size: clamp(24px, 3vw, 31px);
+    font-weight: 740;
+    letter-spacing: -0.03em;
+    line-height: 1.16;
+    color: var(--ink);
+  }
+
+  .hero-sub {
+    margin: 8px 0 0;
+    font-size: 14px;
+    color: var(--ink-secondary);
+    max-width: 58ch;
+  }
+
+  .install-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    align-items: stretch;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .install-pill {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-width: 0;
+    max-width: 100%;
+    background: var(--cmd-bg);
+    color: var(--cmd-ink);
+    border: 1px solid var(--cmd-bd);
+    border-radius: var(--radius-md);
+    padding: 9px 10px 9px 13px;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .install-code {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.45;
+    overflow-x: auto;
+    white-space: nowrap;
+    scrollbar-width: none;
+  }
+
+  .install-code-line {
+    display: block;
+  }
+
+  .install-code::-webkit-scrollbar { display: none; }
+
+  .install-prompt {
+    color: var(--gold);
+    user-select: none;
+    margin-right: 6px;
+  }
+
+  .copy-btn {
+    flex-shrink: 0;
+    appearance: none;
+    border: 1px solid rgba(240, 216, 152, 0.32);
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--pine-ink);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 11px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .copy-btn:hover {
+    background: rgba(255, 255, 255, 0.16);
+    border-color: rgba(240, 216, 152, 0.55);
+  }
+
+  .copy-btn.is-copied {
+    background: rgba(74, 222, 128, 0.2);
+    border-color: rgba(74, 222, 128, 0.55);
+    color: #b7f7ce;
+  }
+
+  .install-note {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 11.5px;
+    color: var(--ink-muted);
+    padding: 0 2px;
+    flex-wrap: wrap;
+  }
+
+  /* Outcome console: Glance Grid + Inspector */
+  .console-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: -10px;
+  }
+
+  .console-label {
+    font-size: 12px;
+    font-weight: 650;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--ink-muted);
+  }
+
+  .console-hint {
+    font-size: 12px;
+    color: var(--ink-muted);
+  }
+
+  .console {
+    display: grid;
+    grid-template-columns: minmax(0, 1.18fr) minmax(0, 1fr);
+    gap: 16px;
+    align-items: start;
+  }
+
+  .feature-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .feature-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-sm);
+    overflow: hidden;
+    transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+  }
+
+  .feature-card.is-selected {
+    border-color: var(--teal);
+    box-shadow: inset 4px 0 0 var(--teal), var(--shadow-md);
+  }
+
+  .feature-trigger {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 100%;
+    border: 0;
+    background-color: var(--surface);
+    color: inherit;
+    font-family: inherit;
+    text-align: left;
+    padding: 11px 14px 11px 16px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .feature-trigger:hover {
+    background-color: var(--surface-hover);
+  }
+
+  .feature-card.is-selected .feature-trigger:hover {
+    background-color: var(--surface);
+  }
+
+  .feature-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .feature-title {
+    font-size: 14.5px;
+    font-weight: 660;
+    letter-spacing: -0.012em;
+    color: var(--ink);
+    line-height: 1.3;
+  }
+
+  .feature-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .chevron {
+    display: none;
+    width: 15px;
+    height: 15px;
+    color: var(--ink-muted);
+    transition: transform 160ms ease;
+  }
+
+  .feature-card.is-selected .chevron {
+    transform: rotate(180deg);
+    color: var(--teal);
+  }
+
+  .feature-receipts {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 6px 14px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+    line-height: 1.35;
+  }
+
+  .receipt-win {
+    color: var(--ink-secondary);
+    font-weight: 550;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .receipt-catch {
+    color: var(--ink-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Verdict badges */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    font-size: 11px;
+    font-weight: 650;
+    padding: 2px 9px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    white-space: nowrap;
+    line-height: 1.45;
+  }
+
+  .badge-win { background: var(--win-bg); color: var(--win-fg); border-color: var(--win-bd); }
+  .badge-warn { background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-bd); }
+  .badge-fail { background: var(--fail-bg); color: var(--fail-fg); border-color: var(--fail-bd); }
+  .badge-info { background: var(--info-bg); color: var(--info-fg); border-color: var(--info-bd); }
+
+  /* Desktop right-hand inspector */
+  .inspector {
+    position: sticky;
+    top: 18px;
+    background: var(--surface-alt);
+    border: 1px solid var(--border);
+    border-top: 3px solid var(--teal);
+    border-radius: var(--radius-lg);
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 15px;
+    box-shadow: var(--shadow-md);
+  }
+
+  .ins-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .ins-title {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.28;
+    color: var(--ink);
+  }
+
+  .ins-summary {
+    margin: 0;
+    font-size: 13.5px;
+    color: var(--ink-secondary);
+    line-height: 1.5;
+  }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 10px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .kpi-label {
+    font-size: 11px;
+    color: var(--ink-muted);
+    font-weight: 500;
+  }
+
+  .kpi-value {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--ink);
+    line-height: 1.3;
+  }
+
+  .kpi-value.tone-win { color: var(--win-fg); }
+  .kpi-value.tone-warn { color: var(--warn-fg); }
+  .kpi-value.tone-fail { color: var(--fail-fg); }
+
+  .downside-box {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--warn-fg);
+    border-radius: var(--radius-sm);
+    padding: 11px 13px;
+    font-size: 13px;
+    color: var(--ink-secondary);
+    line-height: 1.48;
+  }
+
+  .downside-box.tone-fail {
+    border-left-color: var(--fail-fg);
+  }
+
+  .downside-box strong {
+    color: var(--ink);
+    font-weight: 660;
+  }
+
+  .guidance {
+    margin: 0;
+    font-size: 13px;
+    color: var(--ink-secondary);
+    line-height: 1.48;
+  }
+
+  .guidance strong {
+    color: var(--ink);
+    font-weight: 660;
+  }
+
+  .tech-note {
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    font-size: 11.5px;
+    color: var(--ink-muted);
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  /* Inline mobile accordion panel (hidden on desktop >= 860px) */
+  .inline-panel {
+    display: none;
+    background: var(--surface-alt);
+    border-top: 1px solid var(--border);
+    padding: 14px 15px 15px 17px;
+    flex-direction: column;
+    gap: 11px;
+  }
+
+  /* Footer */
+  .footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 18px;
+    flex-wrap: wrap;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--ink-muted);
+  }
+
+  .footer a {
+    color: var(--ink-secondary);
+    text-decoration: underline;
+    text-decoration-color: var(--border-strong);
+    text-underline-offset: 3px;
+  }
+
+  .footer a:hover {
+    color: var(--ink);
+    text-decoration-color: var(--teal);
+  }
+
+  /* Responsive: mobile / narrow inline accordion (< 860px) */
+  @media (max-width: 859px) {
+    .shell {
+      padding: 14px 16px 28px;
+      gap: 16px;
+    }
+    .hero {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 12px;
+    }
+    .console {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .console-hint-desktop {
+      display: none;
+    }
+    .inspector {
+      display: none;
+    }
+    .chevron {
+      display: block;
+    }
+    .feature-card.is-selected .inline-panel {
+      display: flex;
+    }
+  }
+
+  @media (min-width: 860px) {
+    .console-hint-mobile {
+      display: none;
+    }
+  }
+
+  @media (max-width: 440px) {
+    .kpi-grid {
+      grid-template-columns: 1fr;
+    }
+    .brand-meta {
+      display: none;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      transition-duration: 0.01ms !important;
+      animation-duration: 0.01ms !important;
+    }
+  }
+</style>
+<noscript>
+  <style>
+    .inspector { display: none !important; }
+    .inline-panel { display: flex !important; }
+    .copy-btn, #theme-toggle { display: none !important; }
+  </style>
+</noscript>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <a class="brand" href="https://github.com/coma-toast/dragonfly-engine" rel="noopener noreferrer">
+      <svg class="brand-mark" viewBox="0 0 48 48" aria-hidden="true">
+        <rect x="2.5" y="2.5" width="43" height="43" rx="11" fill="#142c26" stroke="#ddb968" stroke-width="2" />
+        <path d="M22.2 18.2C16.2 14 9 14.2 8.6 17.4 8.2 20.6 15.2 22 22.2 20Z" fill="#4cb8a8" />
+        <path d="M25.8 18.2C31.8 14 39 14.2 39.4 17.4 39.8 20.6 32.8 22 25.8 20Z" fill="#4cb8a8" />
+        <path d="M22.4 20.8C16.6 21.4 10.6 23.4 11 26.2 11.5 29 17.4 27.6 22.6 22.6Z" fill="#2e847c" />
+        <path d="M25.6 20.8C31.4 21.4 37.4 23.4 37 26.2 36.5 29 30.6 27.6 25.4 22.6Z" fill="#2e847c" />
+        <circle cx="24" cy="14" r="1.9" fill="#f0d898" />
+        <path d="M22.7 17.2C22.7 16.4 25.3 16.4 25.3 17.2L24.5 36.6C24.3 37.8 23.7 37.8 23.5 36.6Z" fill="#f0d898" />
+      </svg>
+      <span class="brand-name">Dragonfly Engine</span>
+      <span class="brand-meta">Apple Silicon MLX server</span>
+    </a>
+
+    <nav class="nav-actions" aria-label="Primary">
+      <a class="nav-link" href="https://github.com/coma-toast/dragonfly" rel="noopener noreferrer">Companion Dragonfly</a>
+      <a class="nav-link" href="https://github.com/coma-toast/dragonfly-engine#experiments-theory-vs-measured-reality" rel="noopener noreferrer">Full Benchmarks</a>
+      <a class="nav-link" href="https://github.com/coma-toast/dragonfly-engine" rel="noopener noreferrer">GitHub</a>
+      <button type="button" class="nav-btn" id="theme-toggle" aria-label="Toggle light and dark theme">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+        </svg>
+        <span id="theme-label">Theme</span>
+      </button>
+    </nav>
+  </header>
+
+  <section class="hero" aria-labelledby="hero-heading">
+    <div>
+      <h1 class="hero-title" id="hero-heading">Local Apple Silicon AI, with honest results on every feature.</h1>
+      <p class="hero-sub">Forked from oMLX with zero overhead. Every experimental feature starts off — click any row to inspect what actually won on an M2 Max 64 GB and what missed the bar.</p>
+    </div>
+
+    <div class="install-wrap">
+      <div class="install-pill">
+        <code class="install-code" id="install-cmd"><span class="install-code-line"><span class="install-prompt" aria-hidden="true">$</span>git clone https://github.com/coma-toast/dragonfly-engine.git</span><span class="install-code-line"><span class="install-prompt" aria-hidden="true">$</span>cd dragonfly-engine &amp;&amp; make install</span></code>
+        <button type="button" class="copy-btn" id="copy-install">Copy</button>
+      </div>
+      <div class="install-note">
+        <span>Requires macOS 15+, Python 3.11–3.13, Apple Silicon (M1–M5)</span>
+        <span>No full Xcode? Use <code>make install-no-kernels</code></span>
+      </div>
+    </div>
+  </section>
+
+  <div class="console-head">
+    <span class="console-label">Honest feature scorecard (6 capabilities)</span>
+    <span class="console-hint console-hint-desktop">Select a row or use arrow keys to inspect measured receipts</span>
+    <span class="console-hint console-hint-mobile">Tap any row to expand measured receipts inline</span>
+  </div>
+
+  <main class="console" aria-label="Feature outcomes and measured evidence">
+    <div class="feature-list" id="feature-list" role="listbox" aria-label="Dragonfly Engine features">
+      <noscript>
+        <article class="feature-card is-selected"><div class="inline-panel"><strong>Run local models at full Apple Silicon speed (Keep on):</strong> 63.3 tokens/sec (+4.1% vs upstream). Downside: needs full Xcode for fastest Metal kernels.</div></article>
+        <article class="feature-card is-selected"><div class="inline-panel"><strong>Shrink long tool history without losing accuracy (Long chats):</strong> 84.6% faster start on 64K prompts at 100% accuracy. Downside: experimental direct cache shortcut scored 75% and stays off.</div></article>
+        <article class="feature-card is-selected"><div class="inline-panel"><strong>Speed up repetitive code generation (Code only):</strong> +15.2% faster on repeated repo code. Downside: 5–7% slower on prose and normal chat.</div></article>
+        <article class="feature-card is-selected"><div class="inline-panel"><strong>Keep speed up after chat compaction (Leave off):</strong> +2.8 tokens/step when matched, 8.5 MB RAM. Downside: matched in only 3 of 20 real coding sessions.</div></article>
+        <article class="feature-card is-selected"><div class="inline-panel"><strong>Send smaller prompts from coding agents (Works solo):</strong> 75% fewer input tokens with any cloud or local model. Downside: toggle paired server experiments selectively.</div></article>
+        <article class="feature-card is-selected"><div class="inline-panel"><strong>Prevent 64 GB memory stalls &amp; control SSD wear (Keep on):</strong> Dropped stalls from 174 to 0. Downside: disk caching writes 10x–50x more than overlays; use RAM-only caching for zero wear.</div></article>
+      </noscript>
+    </div>
+
+    <aside class="inspector" id="desktop-inspector" aria-live="polite" aria-label="Selected feature evidence"></aside>
+  </main>
+
+  <footer class="footer">
+    <span>All figures measured on Apple M2 Max 64 GB. Raw benchmark tables live in <a href="https://github.com/coma-toast/dragonfly-engine#experiments-theory-vs-measured-reality" rel="noopener noreferrer">README.md</a>.</span>
+    <span>Apache 2.0 · Forked from <a href="https://github.com/jundot/omlx" rel="noopener noreferrer">oMLX</a> · Zero lock-in with <a href="https://github.com/coma-toast/dragonfly" rel="noopener noreferrer">Dragonfly</a></span>
+  </footer>
+</div>
+
+<script>
+(function () {
+  var INSTALL_TEXT = "git clone https://github.com/coma-toast/dragonfly-engine.git && cd dragonfly-engine && make install";
+
+  var FEATURES = [
+    {
+      id: "core-server",
+      title: "Run local models at full Apple Silicon speed",
+      badge: "Keep on",
+      badgeClass: "badge-win",
+      winShort: "63.3 tokens/sec (+4.1% faster than upstream)",
+      catchShort: "Needs full Xcode for fastest GPU kernels",
+      summary: "Serves text, vision, audio, embedding, and reranker models locally with continuous batching, RAM + disk caching, multi-Mac clustering, and a native macOS menu bar app.",
+      kpis: [
+        { label: "Measured speed", value: "63.3 tokens/sec", tone: "tone-win" },
+        { label: "Recommended", value: "Keep enabled", tone: "" },
+        { label: "Disk writes", value: "High if disk cache on", tone: "" },
+        { label: "Tested hardware", value: "M2 Max 64 GB", tone: "" }
+      ],
+      downsideTone: "",
+      downside: "Some newer sparse-attention model families drop up to 30x slower if built without Apple's full Xcode Metal toolchain (Command Line Tools alone are not enough).",
+      guidance: "Ready as a daily driver with zero overhead over upstream oMLX. Turn on RAM-only caching if you want to eliminate disk writes.",
+      mechanism: "MLX inference + custom Metal GPU kernels + native SwiftUI menu bar",
+      defaultState: "Default: On"
+    },
+    {
+      id: "context-indexing",
+      title: "Shrink long tool history without losing accuracy",
+      badge: "Long chats",
+      badgeClass: "badge-win",
+      winShort: "84.6% faster start on 64K prompts (100% accuracy)",
+      catchShort: "Faster experimental shortcut dropped to 75% accuracy",
+      summary: "Stores older tool outputs in a local database, keeps recent turns inline, and pulls archived details back in ~1 ms only when the model asks for them.",
+      kpis: [
+        { label: "Wait time cut", value: "-84.6% at 64K", tone: "tone-win" },
+        { label: "Answer accuracy", value: "100% verified", tone: "tone-win" },
+        { label: "Extra disk wear", value: "Zero extra cache writes", tone: "" },
+        { label: "Tested hardware", value: "M2 Max 64 GB", tone: "" }
+      ],
+      downsideTone: "tone-fail",
+      downside: "An experimental direct cache-stitching shortcut ran 3.4x faster on pure-attention models, but dropped answer accuracy to 75% (below the 97% bar) and stays turned off. Short full-file rewrite loops also saw slower turn-4 starts before a 24K token threshold was added.",
+      guidance: "Turn on standard disk-backed indexing for long 32K–64K+ research or tool-heavy sessions. Leave off for short multi-turn rewrite loops where prefix caching is already fast.",
+      mechanism: "Local SQLite + zstd archive with on-demand lookup",
+      defaultState: "Default: Off (opt-in)"
+    },
+    {
+      id: "code-prediction",
+      title: "Speed up repetitive code generation",
+      badge: "Code only",
+      badgeClass: "badge-warn",
+      winShort: "+15.2% faster when repeating repository code",
+      catchShort: "5–7% slower on prose and normal chat",
+      summary: "Preloads repeated code phrases from your repository into memory so speculative decoding can accept longer multi-token jumps in a single step.",
+      kpis: [
+        { label: "Code reuse gain", value: "+15.2% tokens/sec", tone: "tone-win" },
+        { label: "Mixed prose turns", value: "-4.6% to -6.8%", tone: "tone-warn" },
+        { label: "Disk writes", value: "Under 100 MB/day", tone: "" },
+        { label: "Tested hardware", value: "M2 Max 64 GB", tone: "" }
+      ],
+      downsideTone: "",
+      downside: "First-turn cold latency jumped from 2.5s to 6.4s–13.4s before settling, and prose or reasoning turns were slower than standard neural speculative drafting.",
+      guidance: "Turn on only for repetitive code generation or cross-request code reuse; leave off for general chat and reasoning.",
+      mechanism: "In-memory repository phrase table for speculative decoding",
+      defaultState: "Default: Off (opt-in)"
+    },
+    {
+      id: "compaction-cache",
+      title: "Keep speed up after chat compaction",
+      badge: "Leave off",
+      badgeClass: "badge-fail",
+      winShort: "+2.8 tokens/step when matched (8.5 MB RAM)",
+      catchShort: "Only matched in 3 of 20 real coding sessions",
+      summary: "Keeps a tiny in-RAM index of pre-compaction text so speculative decoding can still copy repeated phrases right after chat history is summarized.",
+      kpis: [
+        { label: "When matched", value: "+2.8 tokens/step", tone: "tone-warn" },
+        { label: "Session hit rate", value: "3 of 20 sessions", tone: "tone-fail" },
+        { label: "Disk writes", value: "Zero during output", tone: "" },
+        { label: "Tested hardware", value: "M2 Max 64 GB", tone: "" }
+      ],
+      downsideTone: "tone-fail",
+      downside: "Compacted summaries usually rewrite code into prose rather than keeping verbatim lines, so the 20-session average gain was only +0.07 tokens/step and steady throughput was flat. Background draft fine-tuning remains disabled.",
+      guidance: "Leave off for typical coding and chat workflows unless your agent compacts exact code blocks verbatim.",
+      mechanism: "In-RAM suffix index across 16 recent sessions",
+      defaultState: "Default: Off (opt-in)"
+    },
+    {
+      id: "mcp-bridge",
+      title: "Send smaller prompts from coding agents",
+      badge: "Works solo",
+      badgeClass: "badge-info",
+      winShort: "75% fewer input tokens with any cloud or local model",
+      catchShort: "Bulk-enabling all engine flags broke short streaming replies",
+      summary: "Pairs optionally over local HTTP with Dragonfly (a standalone code-indexing MCP server) to send concise symbol outlines instead of whole files, plus shared metrics and prewarming.",
+      kpis: [
+        { label: "Token savings", value: "-74.8% (up to -88%)", tone: "tone-win" },
+        { label: "Vendor lock-in", value: "None (any LLM)", tone: "" },
+        { label: "Memory footprint", value: "45 MB RAM", tone: "" },
+        { label: "Tested hardware", value: "M2 Max 64 GB", tone: "" }
+      ],
+      downsideTone: "",
+      downside: "Early end-to-end tests with every experimental server flag enabled at once triggered empty replies on short streaming turns (since guarded so lookup tools only attach when archived context exists).",
+      guidance: "Use Dragonfly standalone with any cloud or local LLM today; if pairing locally, enable individual server features selectively.",
+      mechanism: "Optional loopback HTTP bridge between Dragonfly MCP and the server",
+      defaultState: "Default: Optional"
+    },
+    {
+      id: "memory-ssd-guard",
+      title: "Prevent 64 GB memory stalls & control SSD wear",
+      badge: "Keep on",
+      badgeClass: "badge-win",
+      winShort: "Dropped 64 GB memory stalls from 174 to 0",
+      catchShort: "Disk caching wears SSDs 10x–50x faster than overlays",
+      summary: "Single-model residency mode, hard memory limits, tail-first disk cache eviction so multi-turn prefix chains stay intact, and transparent daily SSD write budgets.",
+      kpis: [
+        { label: "Memory stalls", value: "174 -> 0 (2.6 hrs)", tone: "tone-win" },
+        { label: "Multi-turn cache", value: "Full chain preserved", tone: "tone-win" },
+        { label: "Zero-wear option", value: "RAM-only toggle", tone: "" },
+        { label: "Tested hardware", value: "M2 Max 64 GB", tone: "" }
+      ],
+      downsideTone: "",
+      downside: "Keeping 3 or more models loaded simultaneously on a 64 GB Mac triggers frequent memory-reclaim pauses. Cold disk caching writes 10x–50x more data per day than any experimental overlay.",
+      guidance: "Turn on single-model residency on 64 GB Macs during long sessions, and switch on RAM-only caching if minimizing SSD wear is your priority.",
+      mechanism: "Memory ceiling enforcer + tail-first two-tier cache eviction",
+      defaultState: "Default: On"
+    }
+  ];
+
+  var selectedIndex = 0;
+  var listEl = document.getElementById("feature-list");
+  var inspectorEl = document.getElementById("desktop-inspector");
+
+  function esc(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function renderEvidenceBody(item, includeHeader) {
+    var kpisHtml = item.kpis.map(function (k) {
+      return (
+        '<div class="kpi">' +
+          '<span class="kpi-label">' + esc(k.label) + "</span>" +
+          '<span class="kpi-value ' + esc(k.tone) + '">' + esc(k.value) + "</span>" +
+        "</div>"
+      );
+    }).join("");
+
+    var headerHtml = includeHeader
+      ? '<div class="ins-head">' +
+          '<h2 class="ins-title">' + esc(item.title) + "</h2>" +
+          '<span class="badge ' + esc(item.badgeClass) + '">' + esc(item.badge) + "</span>" +
+        "</div>"
+      : "";
+
+    return (
+      headerHtml +
+      '<p class="ins-summary">' + esc(item.summary) + "</p>" +
+      '<div class="kpi-grid">' + kpisHtml + "</div>" +
+      '<div class="downside-box ' + esc(item.downsideTone) + '"><strong>Honest downside:</strong> ' + esc(item.downside) + "</div>" +
+      '<p class="guidance"><strong>Bottom line:</strong> ' + esc(item.guidance) + "</p>" +
+      '<div class="tech-note"><span>' + esc(item.mechanism) + "</span><span>" + esc(item.defaultState) + "</span></div>"
+    );
+  }
+
+  function renderAll() {
+    listEl.innerHTML = FEATURES.map(function (item, idx) {
+      var isSel = idx === selectedIndex;
+      return (
+        '<article class="feature-card' + (isSel ? " is-selected" : "") + '" data-index="' + idx + '">' +
+          '<button type="button" class="feature-trigger" role="option" id="opt-' + esc(item.id) + '" aria-selected="' + (isSel ? "true" : "false") + '" aria-expanded="' + (isSel ? "true" : "false") + '" aria-controls="panel-' + esc(item.id) + '">' +
+            '<div class="feature-top">' +
+              '<span class="feature-title">' + esc(item.title) + "</span>" +
+              '<span class="feature-right">' +
+                '<span class="badge ' + esc(item.badgeClass) + '">' + esc(item.badge) + "</span>" +
+                '<svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>' +
+              "</span>" +
+            "</div>" +
+            '<div class="feature-receipts">' +
+              '<span class="receipt-win">' + esc(item.winShort) + "</span>" +
+              '<span class="receipt-catch">' + esc(item.catchShort) + "</span>" +
+            "</div>" +
+          "</button>" +
+          '<div class="inline-panel" id="panel-' + esc(item.id) + '">' +
+            renderEvidenceBody(item, false) +
+          "</div>" +
+        "</article>"
+      );
+    }).join("");
+
+    inspectorEl.innerHTML = renderEvidenceBody(FEATURES[selectedIndex], true);
+
+    var triggers = listEl.querySelectorAll(".feature-trigger");
+    triggers.forEach(function (btn, idx) {
+      btn.addEventListener("click", function () {
+        selectFeature(idx, false);
+      });
+      btn.addEventListener("keydown", function (e) {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          selectFeature((idx + 1) % FEATURES.length, true);
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          selectFeature((idx - 1 + FEATURES.length) % FEATURES.length, true);
+        } else if (e.key === "Home") {
+          e.preventDefault();
+          selectFeature(0, true);
+        } else if (e.key === "End") {
+          e.preventDefault();
+          selectFeature(FEATURES.length - 1, true);
+        }
+      });
+    });
+  }
+
+  function selectFeature(idx, focusTrigger) {
+    selectedIndex = idx;
+    var cards = listEl.querySelectorAll(".feature-card");
+    cards.forEach(function (card, i) {
+      var active = i === selectedIndex;
+      card.classList.toggle("is-selected", active);
+      var btn = card.querySelector(".feature-trigger");
+      if (btn) {
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+        btn.setAttribute("aria-expanded", active ? "true" : "false");
+        if (active && focusTrigger) {
+          btn.focus();
+        }
+      }
+    });
+    inspectorEl.innerHTML = renderEvidenceBody(FEATURES[selectedIndex], true);
+  }
+
+  renderAll();
+
+  // Copyable install pill
+  var copyBtn = document.getElementById("copy-install");
+  if (copyBtn) {
+    copyBtn.addEventListener("click", function () {
+      var onCopied = function () {
+        copyBtn.textContent = "Copied";
+        copyBtn.classList.add("is-copied");
+        setTimeout(function () {
+          copyBtn.textContent = "Copy";
+          copyBtn.classList.remove("is-copied");
+        }, 1600);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(INSTALL_TEXT).then(onCopied, function () {
+          fallbackCopy(INSTALL_TEXT);
+          onCopied();
+        });
+      } else {
+        fallbackCopy(INSTALL_TEXT);
+        onCopied();
+      }
+    });
+  }
+
+  function fallbackCopy(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); } catch (e) {}
+    document.body.removeChild(ta);
+  }
+
+  // Light / dark theme switcher
+  var themeBtn = document.getElementById("theme-toggle");
+  var themeLabel = document.getElementById("theme-label");
+
+  function currentTheme() {
+    var attr = document.documentElement.getAttribute("data-theme");
+    if (attr === "light" || attr === "dark") return attr;
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+
+  function syncThemeLabel() {
+    if (!themeLabel) return;
+    themeLabel.textContent = currentTheme() === "dark" ? "Light mode" : "Dark mode";
+  }
+
+  syncThemeLabel();
+
+  if (themeBtn) {
+    themeBtn.addEventListener("click", function () {
+      var next = currentTheme() === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", next);
+      try { localStorage.setItem("dragonfly-landing-theme", next); } catch (e) {}
+      syncThemeLabel();
+    });
+  }
+})();
+</script>
+</body>
+</html>
