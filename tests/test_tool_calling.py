@@ -6184,6 +6184,215 @@ def test_qwen_drifted_call_body_is_recovered(body):
 @pytest.mark.parametrize(
     "text",
     [
+        '<tool_call>\n< function=bash>\n<parameter name="command">ls</parameter>\n'
+        "</function>\n</tool_call>",
+        '<tool_call>\n< function_calls>\n<invoke name="bash">\n'
+        '<parameter name="command">ls</parameter>\n</invoke>\n</function_calls>',
+        '<tool_call>\n<function_calls>\n<invoke name="bash">\n'
+        '<parameter name="command">ls</parameter>\n</invoke>\n</function_calls>',
+        '<tool_call>\n<function_calls>\n<invoke name="bash">\n'
+        '<parameter name="command">ls</parameter>\n</invoke>\n</function_calls>\n'
+        "</tool_call>",
+        '<tool_call>\n<function=bash>\n<parameter name="command">ls</parameter>\n'
+        "</function>",
+        '<tool_call>\n<function=bash>\n<parameter name="command">ls</parameter>\n'
+        "</function>\n</tool_call>",
+        '<tool_call>\n<invoke name="bash">\n<parameter name="command">ls</parameter>\n'
+        "</invoke>",
+    ],
+    ids=[
+        "space_function_attr_param",
+        "space_function_calls_unclosed",
+        "lt_function_calls_unclosed",
+        "lt_function_calls_closed",
+        "mixed_function_attr_param_unclosed",
+        "mixed_function_attr_param_closed",
+        "direct_invoke_unclosed",
+    ],
+)
+def test_qwen_hybrid_drifted_tool_calls_are_recovered(text):
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"],
+                },
+            },
+        }
+    ]
+    tokenizer = _qwen_parser_tokenizer("mlx_vlm.tools.parsers.qwen3_coder")
+    extraction = extract_tool_calls_with_thinking(
+        "", text, tokenizer, tools, finish_reason="stop"
+    )
+    decoded = [
+        (c.function.name, json.loads(c.function.arguments))
+        for c in extraction.tool_calls
+    ]
+    assert decoded == [("bash", {"command": "ls"})]
+    assert extraction.parse_errors == ()
+
+
+def test_qwen_non_trailing_drifted_tool_call_is_recovered():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"],
+                },
+            },
+        }
+    ]
+    text = (
+        '<tool_call>\n< function=bash>\n<parameter name="command">pwd</parameter>\n'
+        "</function>\n</tool_call>\n"
+        "<tool_call>\n<function=bash>\n<parameter=command>ls</parameter>\n"
+        "</function>\n</tool_call>"
+    )
+    tokenizer = _qwen_parser_tokenizer("mlx_vlm.tools.parsers.qwen3_coder")
+    extraction = extract_tool_calls_with_thinking(
+        "", text, tokenizer, tools, finish_reason="stop"
+    )
+    decoded = [
+        (c.function.name, json.loads(c.function.arguments))
+        for c in extraction.tool_calls
+    ]
+    assert decoded == [("bash", {"command": "pwd"}), ("bash", {"command": "ls"})]
+    assert extraction.parse_errors == ()
+
+
+def test_qwen_parameter_eq_value_missing_outer_close_is_recovered():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "read",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "limit": {"type": "integer"},
+                        "offset": {"type": "integer"},
+                        "path": {"type": "string"},
+                    },
+                    "required": ["path"],
+                },
+            },
+        }
+    ]
+    text = (
+        "<tool_call>\n<function=read>\n"
+        "<parameter=limit=60\n</parameter>\n"
+        "<parameter=offset=1\n</parameter>\n"
+        "<parameter=path>\nsrc/lib.rs\n</parameter>\n"
+        "</function>"
+    )
+    tokenizer = _qwen_parser_tokenizer("mlx_vlm.tools.parsers.qwen3_coder")
+    extraction = extract_tool_calls_with_thinking(
+        "", text, tokenizer, tools, finish_reason="stop"
+    )
+    assert [
+        (c.function.name, json.loads(c.function.arguments))
+        for c in extraction.tool_calls
+    ] == [("read", {"limit": 60, "offset": 1, "path": "src/lib.rs"})]
+    assert extraction.parse_errors == ()
+
+
+def test_qwen_parameter_ws_gt_and_quoted_int_are_coerced():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "read",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "limit": {"type": "integer"},
+                        "offset": {"type": "integer"},
+                        "path": {"type": "string"},
+                    },
+                    "required": ["path"],
+                },
+            },
+        }
+    ]
+    text = (
+        "<tool_call>\n<function=read>\n"
+        "<parameter=limit >70\n</parameter>\n"
+        '<parameter=offset> "990"\n</parameter>\n'
+        "<parameter=path>\n/tmp/report\n</parameter>\n"
+        "</function>\n</tool_call>"
+    )
+    tokenizer = _qwen_parser_tokenizer("mlx_vlm.tools.parsers.qwen3_coder")
+    _, calls = parse_tool_calls(text, tokenizer, tools)
+    assert len(calls) == 1
+    assert json.loads(calls[0].function.arguments) == {
+        "limit": 70,
+        "offset": 990,
+        "path": "/tmp/report",
+    }
+
+
+def test_edit_edits_array_trailing_comma_json_literal_repairs():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "edit",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "edits": {"type": "array", "items": {"type": "object"}},
+                    },
+                    "required": ["edits"],
+                },
+            },
+        }
+    ]
+    raw = '[{"oldText": "a", "newText": "b", "exact": true,},]'
+    text = (
+        "<tool_call>\n<function=edit>\n"
+        f"<parameter=edits>\n{raw}\n</parameter>\n"
+        "</function>\n</tool_call>"
+    )
+    tokenizer = _qwen_parser_tokenizer("mlx_vlm.tools.parsers.qwen3_coder")
+    _, calls = parse_tool_calls(text, tokenizer, tools)
+    assert len(calls) == 1
+    assert json.loads(calls[0].function.arguments) == {
+        "edits": [{"oldText": "a", "newText": "b", "exact": True}]
+    }
+
+
+def test_tool_call_failure_logs_bounded_excerpt(caplog):
+    from omlx.api.tool_calling import ToolCallExtraction
+    from omlx.server import _tool_call_failure
+
+    extraction = ToolCallExtraction(
+        cleaned_text="",
+        tool_calls=None,
+        cleaned_thinking="",
+        parse_errors=("incomplete",),
+    )
+    with caplog.at_level("WARNING", logger="omlx.server"):
+        err = _tool_call_failure(
+            extraction,
+            finish_reason="stop",
+            raw_excerpt="<tool_call><function=read><parameter=limit=60",
+        )
+    assert err["error"]["code"] == "incomplete_tool_call"
+    assert "excerpt=" in caplog.text
+    assert "<parameter=limit=60" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
         '<tool_call>function_calls><invoke name="add"><parameter name="a">17'
         "</parameter></invoke></function_calls></tool_call>",
         '<tool_call>function_calls><invoke name="add"><parameter name="a">17'

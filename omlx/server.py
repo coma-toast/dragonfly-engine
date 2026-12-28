@@ -5934,6 +5934,7 @@ async def create_chat_completion(
                         extraction,
                         withheld_payload=withheld_payload,
                         finish_reason=output.finish_reason,
+                        raw_excerpt=regular_content,
                     ):
                         raise _ToolCallGenerationError(failure["error"])
                     cleaned_thinking = extraction.cleaned_thinking
@@ -6993,6 +6994,7 @@ def _tool_call_failure(
     *,
     withheld_payload: bool = False,
     finish_reason: str | None = None,
+    raw_excerpt: str = "",
 ) -> dict | None:
     failed = () if extraction is None else extraction.parse_errors
     if finish_reason == "length":
@@ -7009,11 +7011,19 @@ def _tool_call_failure(
         "Model output contains an unrecoverable tool call. "
         "Previously delivered tool calls must not be executed again on retry."
     )
-    logger.warning(
-        "Tool call generation failed: code=%s, failed_calls=%d",
-        code,
-        len(failed) or 1,
-    )
+    if raw_excerpt:
+        logger.warning(
+            "Tool call generation failed: code=%s, failed_calls=%d, excerpt=%.400r",
+            code,
+            len(failed) or 1,
+            raw_excerpt[-400:],
+        )
+    else:
+        logger.warning(
+            "Tool call generation failed: code=%s, failed_calls=%d",
+            code,
+            len(failed) or 1,
+        )
     return _openai_error_body(message, 500, code=code)
 
 
@@ -7062,6 +7072,7 @@ def _finalize_withheld_recovery(
     streamed_tool_calls: list | None = None,
     *,
     finish_reason: str | None,
+    raw_excerpt: str = "",
 ) -> tuple[str, str, dict | None]:
     """Recover quoted-marker prose, or fail a withheld truncated payload.
 
@@ -7070,6 +7081,11 @@ def _finalize_withheld_recovery(
     withheld a payload and no structured tool_calls were produced, even if
     parse_errors is empty.
     """
+    withheld_excerpt = (
+        (tool_filter._recovery_candidate if tool_filter is not None else "")
+        or (thinking_filter._recovery_candidate if thinking_filter is not None else "")
+        or raw_excerpt
+    )
     recovered_thinking, recovered_content, withheld_payload = (
         _take_recoverable_withheld_text(
             tool_filter,
@@ -7084,7 +7100,9 @@ def _finalize_withheld_recovery(
         # The marker was quoted in prose, so this is not a failed tool call.
         return recovered_thinking, recovered_content, None
     if not tool_failure and withheld_payload and not tool_calls:
-        tool_failure = _tool_call_failure(withheld_payload=True)
+        tool_failure = _tool_call_failure(
+            withheld_payload=True, raw_excerpt=withheld_excerpt
+        )
     return recovered_thinking, recovered_content, tool_failure
 
 
@@ -7635,6 +7653,7 @@ async def stream_chat_completion(
         tool_failure = _tool_call_failure(
             extraction,
             finish_reason=last_output.finish_reason if last_output else "stop",
+            raw_excerpt=regular_content,
         )
         cleaned_thinking = extraction.cleaned_thinking
         # Process response_format if specified
@@ -8253,6 +8272,7 @@ async def stream_anthropic_messages(
         tool_failure = _tool_call_failure(
             extraction,
             finish_reason=last_output.finish_reason if last_output else "stop",
+            raw_excerpt=regular_content,
         )
 
     recovered_thinking, recovered_content, tool_failure = _finalize_withheld_recovery(
@@ -8862,6 +8882,7 @@ async def create_anthropic_message(
                     extraction,
                     withheld_payload=withheld_payload,
                     finish_reason=output.finish_reason,
+                    raw_excerpt=regular_content,
                 ):
                     raise _ToolCallGenerationError(failure["error"])
                 cleaned_thinking = extraction.cleaned_thinking
@@ -9723,6 +9744,7 @@ async def create_response(
                         extraction,
                         withheld_payload=withheld_payload,
                         finish_reason=output.finish_reason,
+                        raw_excerpt=regular_content,
                     ):
                         raise _ToolCallGenerationError(failure["error"])
                     cleaned_thinking = extraction.cleaned_thinking
@@ -10306,6 +10328,7 @@ async def stream_responses_api(
         tool_failure = _tool_call_failure(
             extraction,
             finish_reason=last_output.finish_reason if last_output else "stop",
+            raw_excerpt=regular_content,
         )
         if not stream_content:
             cleaned_thinking = (extraction.cleaned_thinking or "").strip()
