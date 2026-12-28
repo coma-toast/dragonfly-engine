@@ -2527,6 +2527,9 @@ def _opens_call(payload: str, tools: Optional[List]) -> bool:
 _LOST_HEADER_CLOSE_RE = re.compile(r"<function=([^\s<>]+)\r?\n\s*</parameter>")
 _DRIFT_WRAP_OPEN_RE = re.compile(r"(?:<\s*)?function_calls\s*>")
 _DRIFT_WRAP_CLOSE_RE = re.compile(r"(?:</\s*function_calls\s*>)?\s*\Z")
+_SLIPPED_TOOL_CALL_CLOSE_RE = re.compile(
+    r"\s*(?:`{1,3}|</\s*tool_calls?\s*>?)\s*\Z"
+)
 _DRIFT_HEAD_RE = re.compile(
     r'<\s*invoke\s+name="([^"\s<>]+)"\s*>|(?:<\s*)?function=([^\s<>]+)\s*>|<\s*([^\s<>/="]+)\s*>'
 )
@@ -2688,8 +2691,10 @@ def _recover_trailing_qwen_calls(
     body = _skip_ws(text, start + len("<tool_call>"))
     end = text.find("</tool_call>", body)
     closed_outer = end >= 0
-    end = len(text) if end < 0 else end
-    if text[end:].removeprefix("</tool_call>").strip():
+    if end < 0:
+        slipped = _SLIPPED_TOOL_CALL_CLOSE_RE.search(text, body)
+        end = slipped.start() if slipped is not None else len(text)
+    elif text[end:].removeprefix("</tool_call>").strip():
         return None
     calls = _recover_drifted_qwen_body(
         text[body:end].rstrip(), tools, closed_outer=closed_outer
@@ -2761,14 +2766,23 @@ def parse_qwen_tool_calls(
         if paired and found is not None:
             end = found[1]
             envelope = text[start:end]
+            slipped_tail = False
         else:
             end = function_end
+            slipped_tail = (
+                end is not None
+                and paired
+                and finish_reason == "stop"
+                and bool(text[end:].strip())
+                and _SLIPPED_TOOL_CALL_CLOSE_RE.match(text, end) is not None
+            )
             if end is None or (
                 paired
                 and (
                     finish_reason != "stop"
                     or (
                         bool(text[end:].strip())
+                        and not slipped_tail
                         and _QWEN_OPEN_RE.match(text[end:].lstrip()) is None
                     )
                 )
@@ -2829,7 +2843,7 @@ def parse_qwen_tool_calls(
         if not parsed:
             errors.append("malformed")
         calls.extend(parsed or [])
-        pos = end
+        pos = len(text) if slipped_tail else end
         if not paired:
             after = _skip_ws(text, pos)
             if text.startswith("</tool_call>", after):
