@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <meta name="color-scheme" content="light dark" />
 <title>Dragonfly Engine — Local Apple Silicon AI with Honest Feature Results</title>
-<meta name="description" content="Local Apple Silicon MLX inference server forked from oMLX with zero overhead. Inspect honest measured wins, downsides, and SSD wear for every feature." />
+<meta name="description" content="Local Apple Silicon MLX inference server forked from oMLX. Inspect honest Factory vs. Latest charts, measured wins, downsides, and SSD wear for every feature." />
 <link rel="icon" type="image/svg+xml" href="images/dragonfly-logo.svg" />
 <script>
   (function () {
@@ -51,6 +51,12 @@
     --info-bg: #e7f4f6;
     --info-bd: #a7d5dc;
     --info-fg: #125c6b;
+
+    --bar-track: #dfe7e4;
+    --bar-factory: #82958f;
+    --bar-win: #1a8b68;
+    --bar-warn: #c77712;
+    --bar-fail: #c23b32;
 
     --cmd-bg: #142c26;
     --cmd-ink: #edf4f2;
@@ -101,6 +107,12 @@
       --info-bd: rgba(76, 184, 168, 0.36);
       --info-fg: #6cd6c6;
 
+      --bar-track: #20322d;
+      --bar-factory: #647b74;
+      --bar-win: #3cc599;
+      --bar-warn: #f0b44c;
+      --bar-fail: #ee6f68;
+
       --cmd-bg: #10221d;
       --cmd-ink: #edf4f1;
       --cmd-muted: #7ab8ad;
@@ -145,6 +157,12 @@
     --info-bd: rgba(76, 184, 168, 0.36);
     --info-fg: #6cd6c6;
 
+    --bar-track: #20322d;
+    --bar-factory: #647b74;
+    --bar-win: #3cc599;
+    --bar-warn: #f0b44c;
+    --bar-fail: #ee6f68;
+
     --cmd-bg: #10221d;
     --cmd-ink: #edf4f1;
     --cmd-muted: #7ab8ad;
@@ -164,6 +182,7 @@
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
+    scroll-behavior: smooth;
   }
 
   body {
@@ -188,10 +207,10 @@
   .shell {
     max-width: 1120px;
     margin: 0 auto;
-    padding: 14px 24px 22px;
+    padding: 14px 24px 32px;
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 18px;
   }
 
   /* Top navigation */
@@ -273,7 +292,7 @@
 
   .nav-btn:hover {
     border-color: var(--border-strong);
-    background: var(--surface-hover);
+    background-color: var(--surface-hover);
   }
 
   .nav-btn svg {
@@ -286,13 +305,13 @@
   .hero {
     display: grid;
     grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.95fr);
-    gap: 18px 24px;
+    gap: 16px 24px;
     align-items: end;
   }
 
   .hero-title {
     margin: 0;
-    font-size: clamp(24px, 3vw, 31px);
+    font-size: clamp(23px, 2.9vw, 30px);
     font-weight: 740;
     letter-spacing: -0.03em;
     line-height: 1.16;
@@ -301,7 +320,7 @@
 
   .hero-sub {
     margin: 8px 0 0;
-    font-size: 14px;
+    font-size: 13.5px;
     color: var(--ink-secondary);
     max-width: 58ch;
   }
@@ -341,11 +360,9 @@
     scrollbar-width: none;
   }
 
-  .install-code-line {
-    display: block;
-  }
-
   .install-code::-webkit-scrollbar { display: none; }
+
+  .install-code-line { display: block; }
 
   .install-prompt {
     color: var(--gold);
@@ -356,6 +373,7 @@
   .copy-btn {
     flex-shrink: 0;
     appearance: none;
+    -webkit-appearance: none;
     border: 1px solid rgba(240, 216, 152, 0.32);
     background: rgba(255, 255, 255, 0.08);
     color: var(--pine-ink);
@@ -389,17 +407,17 @@
     flex-wrap: wrap;
   }
 
-  /* Outcome console: Glance Grid + Inspector */
-  .console-head {
+  /* Section header strip */
+  .section-head {
     display: flex;
     align-items: baseline;
     justify-content: space-between;
     gap: 10px;
     flex-wrap: wrap;
-    margin-bottom: -10px;
+    margin-bottom: -8px;
   }
 
-  .console-label {
+  .section-label {
     font-size: 12px;
     font-weight: 650;
     text-transform: uppercase;
@@ -407,14 +425,15 @@
     color: var(--ink-muted);
   }
 
-  .console-hint {
+  .section-hint {
     font-size: 12px;
     color: var(--ink-muted);
   }
 
+  /* Outcome console: Glance Grid + Inspector */
   .console {
     display: grid;
-    grid-template-columns: minmax(0, 1.18fr) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
     gap: 16px;
     align-items: start;
   }
@@ -431,7 +450,7 @@
     border-radius: var(--radius-md);
     box-shadow: var(--shadow-sm);
     overflow: hidden;
-    transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+    transition: border-color 140ms ease, box-shadow 140ms ease;
   }
 
   .feature-card.is-selected {
@@ -471,7 +490,7 @@
   }
 
   .feature-title {
-    font-size: 14.5px;
+    font-size: 14px;
     font-weight: 660;
     letter-spacing: -0.012em;
     color: var(--ink);
@@ -502,7 +521,7 @@
     display: flex;
     justify-content: space-between;
     align-items: baseline;
-    gap: 6px 14px;
+    gap: 4px 12px;
     flex-wrap: wrap;
     font-size: 12.5px;
     line-height: 1.35;
@@ -540,15 +559,15 @@
   /* Desktop right-hand inspector */
   .inspector {
     position: sticky;
-    top: 18px;
+    top: 16px;
     background: var(--surface-alt);
     border: 1px solid var(--border);
     border-top: 3px solid var(--teal);
     border-radius: var(--radius-lg);
-    padding: 20px;
+    padding: 18px;
     display: flex;
     flex-direction: column;
-    gap: 15px;
+    gap: 12px;
     box-shadow: var(--shadow-md);
   }
 
@@ -561,18 +580,155 @@
 
   .ins-title {
     margin: 0;
-    font-size: 17px;
+    font-size: 16.5px;
     font-weight: 700;
     letter-spacing: -0.02em;
-    line-height: 1.28;
+    line-height: 1.25;
     color: var(--ink);
   }
 
   .ins-summary {
     margin: 0;
-    font-size: 13.5px;
+    font-size: 13px;
     color: var(--ink-secondary);
-    line-height: 1.5;
+    line-height: 1.48;
+  }
+
+  /* Factory vs. Latest bar chart component */
+  .chart-panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .chart-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .chart-title {
+    font-size: 11.5px;
+    font-weight: 660;
+    color: var(--ink);
+    letter-spacing: -0.01em;
+  }
+
+  .legend {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 11px;
+    color: var(--ink-muted);
+    flex-wrap: wrap;
+  }
+
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .swatch {
+    width: 9px;
+    height: 9px;
+    border-radius: 2px;
+    display: inline-block;
+    flex-shrink: 0;
+  }
+
+  .swatch-factory { background: var(--bar-factory); }
+  .swatch-win { background: var(--bar-win); }
+  .swatch-warn { background: var(--bar-warn); }
+
+  .bar-group {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .bar-group-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+  }
+
+  .bar-metric-name {
+    color: var(--ink-secondary);
+    font-weight: 560;
+  }
+
+  .bar-delta {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+
+  .bar-delta.tone-win { color: var(--win-fg); }
+  .bar-delta.tone-warn { color: var(--warn-fg); }
+  .bar-delta.tone-fail { color: var(--fail-fg); }
+  .bar-delta.tone-neutral { color: var(--ink-muted); }
+
+  .bar-pair {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .bar-line {
+    display: grid;
+    grid-template-columns: 48px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .bar-arm {
+    font-size: 10.5px;
+    color: var(--ink-muted);
+    font-weight: 550;
+  }
+
+  .bar-track {
+    height: 8px;
+    border-radius: 999px;
+    background: var(--bar-track);
+    overflow: hidden;
+  }
+
+  .bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    min-width: 3px;
+    transition: width 220ms ease;
+  }
+
+  .bar-fill.is-zero {
+    min-width: 0;
+  }
+
+  .bar-fill.fill-factory { background: var(--bar-factory); }
+  .bar-fill.fill-win { background: var(--bar-win); }
+  .bar-fill.fill-warn { background: var(--bar-warn); }
+  .bar-fill.fill-fail { background: var(--bar-fail); }
+
+  .bar-val {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink);
+    min-width: 68px;
+    text-align: right;
   }
 
   .kpi-grid {
@@ -585,14 +741,14 @@
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
-    padding: 10px 11px;
+    padding: 8px 10px;
     display: flex;
     flex-direction: column;
     gap: 2px;
   }
 
   .kpi-label {
-    font-size: 11px;
+    font-size: 10.5px;
     color: var(--ink-muted);
     font-weight: 500;
   }
@@ -600,7 +756,7 @@
   .kpi-value {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 700;
     color: var(--ink);
     line-height: 1.3;
@@ -615,10 +771,10 @@
     border: 1px solid var(--border);
     border-left: 3px solid var(--warn-fg);
     border-radius: var(--radius-sm);
-    padding: 11px 13px;
-    font-size: 13px;
+    padding: 10px 12px;
+    font-size: 12.5px;
     color: var(--ink-secondary);
-    line-height: 1.48;
+    line-height: 1.46;
   }
 
   .downside-box.tone-fail {
@@ -632,9 +788,9 @@
 
   .guidance {
     margin: 0;
-    font-size: 13px;
+    font-size: 12.5px;
     color: var(--ink-secondary);
-    line-height: 1.48;
+    line-height: 1.46;
   }
 
   .guidance strong {
@@ -643,7 +799,7 @@
   }
 
   .tech-note {
-    padding-top: 10px;
+    padding-top: 9px;
     border-top: 1px solid var(--border);
     font-size: 11.5px;
     color: var(--ink-muted);
@@ -658,9 +814,63 @@
     display: none;
     background: var(--surface-alt);
     border-top: 1px solid var(--border);
-    padding: 14px 15px 15px 17px;
+    padding: 13px 14px 14px 16px;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  /* Dedicated Factory vs. Latest Charts section */
+  .charts-section {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding-top: 6px;
+  }
+
+  .charts-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+    align-items: stretch;
+  }
+
+  .chart-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 14px 15px;
+    box-shadow: var(--shadow-sm);
+    display: flex;
     flex-direction: column;
     gap: 11px;
+  }
+
+  .chart-card-head {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .chart-card-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 680;
+    letter-spacing: -0.015em;
+    color: var(--ink);
+  }
+
+  .chart-card-sub {
+    font-size: 11.5px;
+    color: var(--ink-muted);
+  }
+
+  .chart-card-foot {
+    margin-top: auto;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    font-size: 11.5px;
+    color: var(--ink-muted);
+    line-height: 1.4;
   }
 
   /* Footer */
@@ -701,6 +911,9 @@
     .console {
       grid-template-columns: minmax(0, 1fr);
     }
+    .charts-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
     .console-hint-desktop {
       display: none;
     }
@@ -728,9 +941,13 @@
     .brand-meta {
       display: none;
     }
+    .bar-val {
+      min-width: 58px;
+    }
   }
 
   @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
     *, *::before, *::after {
       transition-duration: 0.01ms !important;
       animation-duration: 0.01ms !important;
@@ -763,8 +980,8 @@
     </a>
 
     <nav class="nav-actions" aria-label="Primary">
+      <a class="nav-link" href="#charts">Factory vs. Latest</a>
       <a class="nav-link" href="https://github.com/coma-toast/dragonfly" rel="noopener noreferrer">Companion Dragonfly</a>
-      <a class="nav-link" href="https://github.com/coma-toast/dragonfly-engine#experiments-theory-vs-measured-reality" rel="noopener noreferrer">Full Benchmarks</a>
       <a class="nav-link" href="https://github.com/coma-toast/dragonfly-engine" rel="noopener noreferrer">GitHub</a>
       <button type="button" class="nav-btn" id="theme-toggle" aria-label="Toggle light and dark theme">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -778,8 +995,8 @@
 
   <section class="hero" aria-labelledby="hero-heading">
     <div>
-      <h1 class="hero-title" id="hero-heading">Local Apple Silicon AI, with honest results on every feature.</h1>
-      <p class="hero-sub">Forked from oMLX with zero overhead. Every experimental feature starts off — click any row to inspect what actually won on an M2 Max 64 GB and what missed the bar.</p>
+      <h1 class="hero-title" id="hero-heading">Local Apple Silicon AI, with honest Factory vs. Latest results.</h1>
+      <p class="hero-sub">Forked from oMLX with zero overhead. Every experimental feature starts off — inspect the latest head-to-head numbers against factory oMLX on an Apple M2 Max 64 GB.</p>
     </div>
 
     <div class="install-wrap">
@@ -794,29 +1011,42 @@
     </div>
   </section>
 
-  <div class="console-head">
-    <span class="console-label">Honest feature scorecard (6 capabilities)</span>
-    <span class="console-hint console-hint-desktop">Select a row or use arrow keys to inspect measured receipts</span>
-    <span class="console-hint console-hint-mobile">Tap any row to expand measured receipts inline</span>
+  <div class="section-head">
+    <span class="section-label">Honest feature scorecard (Factory vs. Latest)</span>
+    <span class="section-hint console-hint-desktop">Select a row or use arrow keys to inspect charts and downsides</span>
+    <span class="section-hint console-hint-mobile">Tap any row to expand charts and downsides inline</span>
   </div>
 
-  <main class="console" aria-label="Feature outcomes and measured evidence">
+  <main class="console" aria-label="Feature outcomes and Factory vs. Latest evidence">
     <div class="feature-list" id="feature-list" role="listbox" aria-label="Dragonfly Engine features">
       <noscript>
-        <article class="feature-card is-selected"><div class="inline-panel"><strong>Run local models at full Apple Silicon speed (Keep on):</strong> 63.3 tokens/sec (+4.1% vs upstream). Downside: needs full Xcode for fastest Metal kernels.</div></article>
-        <article class="feature-card is-selected"><div class="inline-panel"><strong>Shrink long tool history without losing accuracy (Long chats):</strong> 84.6% faster start on 64K prompts at 100% accuracy. Downside: experimental direct cache shortcut scored 75% and stays off.</div></article>
-        <article class="feature-card is-selected"><div class="inline-panel"><strong>Speed up repetitive code generation (Code only):</strong> +15.2% faster on repeated repo code. Downside: 5–7% slower on prose and normal chat.</div></article>
-        <article class="feature-card is-selected"><div class="inline-panel"><strong>Keep speed up after chat compaction (Leave off):</strong> +2.8 tokens/step when matched, 8.5 MB RAM. Downside: matched in only 3 of 20 real coding sessions.</div></article>
-        <article class="feature-card is-selected"><div class="inline-panel"><strong>Send smaller prompts from coding agents (Works solo):</strong> 75% fewer input tokens with any cloud or local model. Downside: toggle paired server experiments selectively.</div></article>
-        <article class="feature-card is-selected"><div class="inline-panel"><strong>Prevent 64 GB memory stalls &amp; control SSD wear (Keep on):</strong> Dropped stalls from 174 to 0. Downside: disk caching writes 10x–50x more than overlays; use RAM-only caching for zero wear.</div></article>
+        <article class="feature-card is-selected"><div class="inline-panel"><strong>Run local models at full Apple Silicon speed (Keep on):</strong> Factory 60.9 vs Latest 63.3 tokens/sec (+4.1%); Terminal tasks tied at 6/8 passed with 2.8% faster total time. Downside: needs full Xcode for fastest Metal kernels.</div></article>
+        <article class="feature-card is-selected"><div class="inline-panel"><strong>Shrink long tool history without losing accuracy (Long chats):</strong> Factory 529.8s vs Latest 81.4s wait on 64K prompts (-84.6%) at 100% accuracy. Downside: experimental cache-stitching shortcut scored 75% and stays off.</div></article>
+        <article class="feature-card is-selected"><div class="inline-panel"><strong>Speed up repetitive code generation (Code only):</strong> Factory 92.9 vs Latest 107.0 tokens/sec (+15.2%) on repeated repo code. Downside: 6.8% slower on mixed prose (67.8 vs 63.2 tokens/sec).</div></article>
+        <article class="feature-card is-selected"><div class="inline-panel"><strong>Keep speed up after chat compaction (Leave off):</strong> 44/44 uploads succeeded with 0 errors and 8.5 MB RAM. Downside: matched verbatim code in only 3 of 20 real coding sessions.</div></article>
+        <article class="feature-card is-selected"><div class="inline-panel"><strong>Send smaller prompts from coding agents (Works solo):</strong> Factory 428K vs Latest 51K input tokens (-88%); latest coding proof solved 137/137 tests vs Factory 134/137 with 0 tool-call failures. Downside: total wall time was slower (1,514s vs 1,001s) without Xcode Metal kernels.</div></article>
+        <article class="feature-card is-selected"><div class="inline-panel"><strong>Prevent 64 GB memory stalls &amp; control SSD wear (Keep on):</strong> Factory 174 vs Latest 0 memory stalls; 100% disk prefix chain restore (vs 40%) and 0 disk-cache misses. Downside: disk caching writes 10x–50x more than overlays; use RAM-only caching for zero wear.</div></article>
       </noscript>
     </div>
 
     <aside class="inspector" id="desktop-inspector" aria-live="polite" aria-label="Selected feature evidence"></aside>
   </main>
 
+  <section class="charts-section" id="charts" aria-labelledby="charts-heading">
+    <div class="section-head" style="margin-bottom:0">
+      <span class="section-label" id="charts-heading">Factory vs. Latest benchmark charts</span>
+      <div class="legend" aria-label="Chart color legend">
+        <span class="legend-item"><i class="swatch swatch-factory"></i>Factory baseline</span>
+        <span class="legend-item"><i class="swatch swatch-win"></i>Latest (better or tie)</span>
+        <span class="legend-item"><i class="swatch swatch-warn"></i>Latest (slower or worse)</span>
+      </div>
+    </div>
+
+    <div class="charts-grid" id="summary-charts"></div>
+  </section>
+
   <footer class="footer">
-    <span>All figures measured on Apple M2 Max 64 GB. Raw benchmark tables live in <a href="https://github.com/coma-toast/dragonfly-engine#experiments-theory-vs-measured-reality" rel="noopener noreferrer">README.md</a>.</span>
+    <span>Only Factory baseline vs. Latest experiment results are shown (Apple M2 Max 64 GB). Full raw tables live in <a href="https://github.com/coma-toast/dragonfly-engine#experiments-theory-vs-measured-reality" rel="noopener noreferrer">README.md</a>.</span>
     <span>Apache 2.0 · Forked from <a href="https://github.com/jundot/omlx" rel="noopener noreferrer">oMLX</a> · Zero lock-in with <a href="https://github.com/coma-toast/dragonfly" rel="noopener noreferrer">Dragonfly</a></span>
   </footer>
 </div>
@@ -831,18 +1061,22 @@
       title: "Run local models at full Apple Silicon speed",
       badge: "Keep on",
       badgeClass: "badge-win",
-      winShort: "63.3 tokens/sec (+4.1% faster than upstream)",
+      winShort: "63.3 vs 60.9 tokens/sec (+4.1%) · Terminal suite -2.8% time",
       catchShort: "Needs full Xcode for fastest GPU kernels",
       summary: "Serves text, vision, audio, embedding, and reranker models locally with continuous batching, RAM + disk caching, multi-Mac clustering, and a native macOS menu bar app.",
+      chartTitle: "Factory vs. Latest (core server)",
+      bars: [
+        { label: "Multi-turn speed (higher is better)", factory: 60.9, latest: 63.3, max: 70, fText: "60.9 tok/s", lText: "63.3 tok/s", delta: "+4.1%", tone: "win" },
+        { label: "Terminal suite time, 8 tasks (lower is better)", factory: 5183, latest: 5039, max: 5500, fText: "5,183 s", lText: "5,039 s", delta: "-2.8%", tone: "win" },
+        { label: "Terminal tasks passed (higher is better)", factory: 75, latest: 75, max: 100, fText: "6 / 8", lText: "6 / 8", delta: "Tie", tone: "win" }
+      ],
       kpis: [
-        { label: "Measured speed", value: "63.3 tokens/sec", tone: "tone-win" },
-        { label: "Recommended", value: "Keep enabled", tone: "" },
-        { label: "Disk writes", value: "High if disk cache on", tone: "" },
-        { label: "Tested hardware", value: "M2 Max 64 GB", tone: "" }
+        { label: "Default state", value: "Enabled", tone: "tone-win" },
+        { label: "Disk writes", value: "High if disk cache on", tone: "" }
       ],
       downsideTone: "",
-      downside: "Some newer sparse-attention model families drop up to 30x slower if built without Apple's full Xcode Metal toolchain (Command Line Tools alone are not enough).",
-      guidance: "Ready as a daily driver with zero overhead over upstream oMLX. Turn on RAM-only caching if you want to eliminate disk writes.",
+      downside: "Native Metal kernels require Apple's full Xcode toolchain (not just Command Line Tools). Without them, sparse-attention models fall back to a ~30x slower generic path, and short terminal tasks had higher first-token wait (2.28s vs 1.23s).",
+      guidance: "Ready as a daily driver with zero overhead over factory oMLX. Switch on RAM-only caching if you want to eliminate disk writes.",
       mechanism: "MLX inference + custom Metal GPU kernels + native SwiftUI menu bar",
       defaultState: "Default: On"
     },
@@ -851,18 +1085,22 @@
       title: "Shrink long tool history without losing accuracy",
       badge: "Long chats",
       badgeClass: "badge-win",
-      winShort: "84.6% faster start on 64K prompts (100% accuracy)",
-      catchShort: "Faster experimental shortcut dropped to 75% accuracy",
-      summary: "Stores older tool outputs in a local database, keeps recent turns inline, and pulls archived details back in ~1 ms only when the model asks for them.",
+      winShort: "81.4s vs 529.8s wait at 64K (-84.6%, 100% accuracy)",
+      catchShort: "Experimental cache-stitching shortcut stayed at 75%",
+      summary: "Stores older tool outputs in a local SQLite archive, keeps recent turns inline, and fetches archived details in ~1 ms on demand while keeping prefix caching intact.",
+      chartTitle: "Factory vs. Latest (64K context retrieval)",
+      bars: [
+        { label: "Wait time, 12B model (lower is better)", factory: 529.8, latest: 81.4, max: 540, fText: "529.8 s", lText: "81.4 s", delta: "-84.6%", tone: "win" },
+        { label: "Wait time, 35B model (lower is better)", factory: 203.6, latest: 48.0, max: 220, fText: "203.6 s", lText: "48.0 s", delta: "-76.4%", tone: "win" },
+        { label: "Active prompt tokens (lower is better)", factory: 69.0, latest: 12.6, max: 72, fText: "69.0K", lText: "12.6K", delta: "-81.8%", tone: "win" }
+      ],
       kpis: [
-        { label: "Wait time cut", value: "-84.6% at 64K", tone: "tone-win" },
         { label: "Answer accuracy", value: "100% verified", tone: "tone-win" },
-        { label: "Extra disk wear", value: "Zero extra cache writes", tone: "" },
-        { label: "Tested hardware", value: "M2 Max 64 GB", tone: "" }
+        { label: "Extra disk wear", value: "Zero cache writes", tone: "" }
       ],
       downsideTone: "tone-fail",
-      downside: "An experimental direct cache-stitching shortcut ran 3.4x faster on pure-attention models, but dropped answer accuracy to 75% (below the 97% bar) and stays turned off. Short full-file rewrite loops also saw slower turn-4 starts before a 24K token threshold was added.",
-      guidance: "Turn on standard disk-backed indexing for long 32K–64K+ research or tool-heavy sessions. Leave off for short multi-turn rewrite loops where prefix caching is already fast.",
+      downside: "An experimental direct cache-stitching shortcut ran 3.4x faster on pure-attention models, but dropped accuracy to 75% (below the 97% bar) and stays turned off. Standard indexing stays gated above 24K tokens so short loops keep exact prefix hits.",
+      guidance: "Enable standard disk-backed indexing for long 32K–64K+ research or tool-heavy sessions. Leave off for short full-file rewrite loops.",
       mechanism: "Local SQLite + zstd archive with on-demand lookup",
       defaultState: "Default: Off (opt-in)"
     },
@@ -871,17 +1109,21 @@
       title: "Speed up repetitive code generation",
       badge: "Code only",
       badgeClass: "badge-warn",
-      winShort: "+15.2% faster when repeating repository code",
-      catchShort: "5–7% slower on prose and normal chat",
-      summary: "Preloads repeated code phrases from your repository into memory so speculative decoding can accept longer multi-token jumps in a single step.",
+      winShort: "107.0 vs 92.9 tokens/sec (+15.2%) on repeated code",
+      catchShort: "63.2 vs 67.8 tokens/sec (-6.8%) on mixed prose",
+      summary: "Preloads repeated code phrases from your repository into memory so speculative decoding can accept longer multi-token jumps in one step.",
+      chartTitle: "Factory vs. Latest (code reuse vs. mixed chat)",
+      bars: [
+        { label: "Repetitive code speed (higher is better)", factory: 92.9, latest: 107.0, max: 115, fText: "92.9 tok/s", lText: "107.0 tok/s", delta: "+15.2%", tone: "win" },
+        { label: "Mixed prose speed (higher is better)", factory: 67.8, latest: 63.2, max: 75, fText: "67.8 tok/s", lText: "63.2 tok/s", delta: "-6.8%", tone: "warn" },
+        { label: "Cold first-turn wait (lower is better)", factory: 2.5, latest: 6.4, max: 7.5, fText: "2.5 s", lText: "6.4 s", delta: "+156%", tone: "warn" }
+      ],
       kpis: [
-        { label: "Code reuse gain", value: "+15.2% tokens/sec", tone: "tone-win" },
-        { label: "Mixed prose turns", value: "-4.6% to -6.8%", tone: "tone-warn" },
-        { label: "Disk writes", value: "Under 100 MB/day", tone: "" },
-        { label: "Tested hardware", value: "M2 Max 64 GB", tone: "" }
+        { label: "Latest code accepts", value: "3,050 / 8,059", tone: "tone-win" },
+        { label: "Disk writes", value: "Under 100 MB/day", tone: "" }
       ],
       downsideTone: "",
-      downside: "First-turn cold latency jumped from 2.5s to 6.4s–13.4s before settling, and prose or reasoning turns were slower than standard neural speculative drafting.",
+      downside: "On prose and reasoning turns it runs 5–7% slower than neural speculative drafting, and cold first-turn wait is longer before settling.",
       guidance: "Turn on only for repetitive code generation or cross-request code reuse; leave off for general chat and reasoning.",
       mechanism: "In-memory repository phrase table for speculative decoding",
       defaultState: "Default: Off (opt-in)"
@@ -891,17 +1133,20 @@
       title: "Keep speed up after chat compaction",
       badge: "Leave off",
       badgeClass: "badge-fail",
-      winShort: "+2.8 tokens/step when matched (8.5 MB RAM)",
-      catchShort: "Only matched in 3 of 20 real coding sessions",
-      summary: "Keeps a tiny in-RAM index of pre-compaction text so speculative decoding can still copy repeated phrases right after chat history is summarized.",
+      winShort: "44/44 uploads reliable (0 errors) · 8.5 MB RAM",
+      catchShort: "Matched verbatim text in only 3 of 20 sessions",
+      summary: "Keeps a tiny in-RAM suffix index across chat compaction so speculative decoding can still copy repeated phrases right after conversation history is summarized.",
+      chartTitle: "Factory vs. Latest (compaction cache)",
+      bars: [
+        { label: "Steady-state speed (higher is better)", factory: 60.8, latest: 60.5, max: 70, fText: "60.8 tok/s", lText: "60.5 tok/s", delta: "-0.4%", tone: "warn" },
+        { label: "Real sessions matched (higher is better)", factory: 0, latest: 15, max: 100, fText: "0 / 20", lText: "3 / 20 (15%)", delta: "Rare hit", tone: "fail" }
+      ],
       kpis: [
-        { label: "When matched", value: "+2.8 tokens/step", tone: "tone-warn" },
-        { label: "Session hit rate", value: "3 of 20 sessions", tone: "tone-fail" },
-        { label: "Disk writes", value: "Zero during output", tone: "" },
-        { label: "Tested hardware", value: "M2 Max 64 GB", tone: "" }
+        { label: "Upload reliability", value: "44 / 44 (0 errors)", tone: "tone-win" },
+        { label: "Disk writes", value: "Zero during output", tone: "" }
       ],
       downsideTone: "tone-fail",
-      downside: "Compacted summaries usually rewrite code into prose rather than keeping verbatim lines, so the 20-session average gain was only +0.07 tokens/step and steady throughput was flat. Background draft fine-tuning remains disabled.",
+      downside: "Even with 100% upload reliability and 8.5 MB RAM use, compacted summaries rewrite code into prose — so it fired in only 3 of 20 real coding sessions (+2.8 tokens/step on hits, +0.07 overall mean). Background draft fine-tuning remains disabled.",
       guidance: "Leave off for typical coding and chat workflows unless your agent compacts exact code blocks verbatim.",
       mechanism: "In-RAM suffix index across 16 recent sessions",
       defaultState: "Default: Off (opt-in)"
@@ -911,19 +1156,24 @@
       title: "Send smaller prompts from coding agents",
       badge: "Works solo",
       badgeClass: "badge-info",
-      winShort: "75% fewer input tokens with any cloud or local model",
-      catchShort: "Bulk-enabling all engine flags broke short streaming replies",
-      summary: "Pairs optionally over local HTTP with Dragonfly (a standalone code-indexing MCP server) to send concise symbol outlines instead of whole files, plus shared metrics and prewarming.",
+      winShort: "137/137 tests solved (vs 134/137) · 0 tool failures · -88% tokens",
+      catchShort: "Wall time slower (1,514s vs 1,001s) without Xcode kernels",
+      summary: "Pairs optionally over local HTTP with Dragonfly (standalone code-indexing MCP server) to send symbol outlines instead of whole files, with tool-call recovery and batched turn pruning.",
+      chartTitle: "Factory vs. Latest (coding agent & prompt size)",
+      bars: [
+        { label: "Input prompt size (lower is better)", factory: 428, latest: 51, max: 450, fText: "428K tok", lText: "51K tok", delta: "-88.0%", tone: "win" },
+        { label: "Target tests solved, latest proof (higher)", factory: 97.8, latest: 100.0, max: 100, fText: "134 / 137", lText: "137 / 137", delta: "+2.2pp", tone: "win" },
+        { label: "Prefix cache hit rate, latest proof (higher)", factory: 97.95, latest: 98.55, max: 100, fText: "97.95%", lText: "98.55%", delta: "+0.6pp", tone: "win" },
+        { label: "Wall time, latest proof (lower is better)", factory: 1001, latest: 1514, max: 1600, fText: "1,001 s", lText: "1,514 s", delta: "+51.3%", tone: "warn" }
+      ],
       kpis: [
-        { label: "Token savings", value: "-74.8% (up to -88%)", tone: "tone-win" },
-        { label: "Vendor lock-in", value: "None (any LLM)", tone: "" },
-        { label: "Memory footprint", value: "45 MB RAM", tone: "" },
-        { label: "Tested hardware", value: "M2 Max 64 GB", tone: "" }
+        { label: "Tool-call failures", value: "0 (Factory: 0)", tone: "tone-win" },
+        { label: "Clean patch size", value: "51.5 KB vs 59.3 KB", tone: "tone-win" }
       ],
       downsideTone: "",
-      downside: "Early end-to-end tests with every experimental server flag enabled at once triggered empty replies on short streaming turns (since guarded so lookup tools only attach when archived context exists).",
-      guidance: "Use Dragonfly standalone with any cloud or local LLM today; if pairing locally, enable individual server features selectively.",
-      mechanism: "Optional loopback HTTP bridge between Dragonfly MCP and the server",
+      downside: "Latest fixes eliminated tool-call failures (0 errors, 0 XML recoveries) and beat Factory on tests solved and patch cleanliness, but wall time and first-token wait (2.25s vs 1.20s) still trail Factory (local build ran without Xcode Metal kernels). Full 10-task rerun is pending.",
+      guidance: "Use Dragonfly standalone with any cloud or local LLM today (-74.8% to -88% prompt tokens); enable paired server experiments selectively.",
+      mechanism: "Optional loopback HTTP bridge + resilient tool-call recovery",
       defaultState: "Default: Optional"
     },
     {
@@ -931,26 +1181,66 @@
       title: "Prevent 64 GB memory stalls & control SSD wear",
       badge: "Keep on",
       badgeClass: "badge-win",
-      winShort: "Dropped 64 GB memory stalls from 174 to 0",
+      winShort: "0 vs 174 memory stalls · 100% vs 40% disk prefix restore",
       catchShort: "Disk caching wears SSDs 10x–50x faster than overlays",
-      summary: "Single-model residency mode, hard memory limits, tail-first disk cache eviction so multi-turn prefix chains stay intact, and transparent daily SSD write budgets.",
+      summary: "Single-model residency mode, hard memory limits, tail-first and leaf-first hybrid disk eviction so shared prefix chains stay intact, and transparent daily SSD write budgets.",
+      chartTitle: "Factory vs. Latest (64 GB stability & cache integrity)",
+      bars: [
+        { label: "64 GB memory stalls, 2.6 hrs (lower)", factory: 174, latest: 0, max: 180, fText: "174", lText: "0", delta: "-100%", tone: "win" },
+        { label: "Two-tier disk prefix restored (higher)", factory: 40, latest: 100, max: 100, fText: "40% (8/20)", lText: "100% (20/20)", delta: "+60pp", tone: "win" },
+        { label: "Mid-session model swaps & misses (lower)", factory: 10, latest: 0, max: 12, fText: "10 misses", lText: "0 misses", delta: "-100%", tone: "win" }
+      ],
       kpis: [
-        { label: "Memory stalls", value: "174 -> 0 (2.6 hrs)", tone: "tone-win" },
-        { label: "Multi-turn cache", value: "Full chain preserved", tone: "tone-win" },
-        { label: "Zero-wear option", value: "RAM-only toggle", tone: "" },
-        { label: "Tested hardware", value: "M2 Max 64 GB", tone: "" }
+        { label: "Zero-wear option", value: "RAM-only toggle", tone: "tone-win" },
+        { label: "Latest 64-turn swaps", value: "0 swaps", tone: "tone-win" }
       ],
       downsideTone: "",
-      downside: "Keeping 3 or more models loaded simultaneously on a 64 GB Mac triggers frequent memory-reclaim pauses. Cold disk caching writes 10x–50x more data per day than any experimental overlay.",
-      guidance: "Turn on single-model residency on 64 GB Macs during long sessions, and switch on RAM-only caching if minimizing SSD wear is your priority.",
-      mechanism: "Memory ceiling enforcer + tail-first two-tier cache eviction",
+      downside: "Keeping 3+ models loaded simultaneously on a 64 GB Mac still causes memory-reclaim pauses unless single-model mode is enabled. Cold disk caching writes 10x–50x more per day than any experimental overlay.",
+      guidance: "Turn on single-model residency on 64 GB Macs during long sessions, and switch on RAM-only caching if SSD longevity is your top priority.",
+      mechanism: "Memory ceiling enforcer + leaf-first two-tier cache eviction",
       defaultState: "Default: On"
+    }
+  ];
+
+  var SUMMARY_CHARTS = [
+    {
+      title: "Long-context wait time (64K)",
+      sub: "Lower is better · 100% answer accuracy",
+      bars: [
+        { label: "12B model wait time", factory: 529.8, latest: 81.4, max: 540, fText: "529.8 s", lText: "81.4 s", delta: "-84.6%", tone: "win" },
+        { label: "35B model wait time", factory: 203.6, latest: 48.0, max: 220, fText: "203.6 s", lText: "48.0 s", delta: "-76.4%", tone: "win" },
+        { label: "Active prompt tokens", factory: 69.0, latest: 12.6, max: 72, fText: "69.0K", lText: "12.6K", delta: "-81.8%", tone: "win" }
+      ],
+      foot: "Disk-backed context indexing cuts 64K wait time up to 84.6% with zero extra cache disk writes."
+    },
+    {
+      title: "Speed across workloads",
+      sub: "Tokens/sec · Higher is better",
+      bars: [
+        { label: "Multi-turn chat base", factory: 60.9, latest: 63.3, max: 112, fText: "60.9", lText: "63.3", delta: "+4.1%", tone: "win" },
+        { label: "Repetitive code reuse", factory: 92.9, latest: 107.0, max: 112, fText: "92.9", lText: "107.0", delta: "+15.2%", tone: "win" },
+        { label: "Terminal suite (8 tasks)", factory: 76.0, latest: 74.3, max: 112, fText: "76.0", lText: "74.3", delta: "-2.2%", tone: "warn" },
+        { label: "Mixed prose & chat", factory: 67.8, latest: 63.2, max: 112, fText: "67.8", lText: "63.2", delta: "-6.8%", tone: "warn" }
+      ],
+      foot: "Zero overhead on base chat and +15.2% on repeated code; prose trails neural drafting."
+    },
+    {
+      title: "Latest post-fix coding proof",
+      sub: "Factory oMLX vs. Latest full stack (35B model)",
+      bars: [
+        { label: "Target tests solved (higher)", factory: 97.8, latest: 100.0, max: 100, fText: "134 / 137", lText: "137 / 137", delta: "+2.2pp", tone: "win" },
+        { label: "Prefix cache hit rate (higher)", factory: 97.95, latest: 98.55, max: 100, fText: "97.95%", lText: "98.55%", delta: "+0.6pp", tone: "win" },
+        { label: "Patch size (smaller is cleaner)", factory: 59.3, latest: 51.5, max: 64, fText: "59.3 KB", lText: "51.5 KB", delta: "-13.2%", tone: "win" },
+        { label: "Total wall time (lower is better)", factory: 1001, latest: 1514, max: 1600, fText: "1,001 s", lText: "1,514 s", delta: "+51.3%", tone: "warn" }
+      ],
+      foot: "0 tool-call failures, 0 model swaps, 0 disk misses. Wall time trails without compiled Metal kernels."
     }
   ];
 
   var selectedIndex = 0;
   var listEl = document.getElementById("feature-list");
   var inspectorEl = document.getElementById("desktop-inspector");
+  var summaryChartsEl = document.getElementById("summary-charts");
 
   function esc(str) {
     return String(str)
@@ -958,6 +1248,40 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  function pct(value, max) {
+    if (!max || value <= 0) return 0;
+    return Math.min(100, Math.max(0, (value / max) * 100));
+  }
+
+  function renderBarsHtml(bars) {
+    return bars.map(function (b) {
+      var fPct = pct(b.factory, b.max).toFixed(1);
+      var lPct = pct(b.latest, b.max).toFixed(1);
+      var lFillClass = b.tone === "warn" ? "fill-warn" : (b.tone === "fail" ? "fill-fail" : "fill-win");
+      var dToneClass = b.tone === "warn" ? "tone-warn" : (b.tone === "fail" ? "tone-fail" : "tone-win");
+      return (
+        '<div class="bar-group">' +
+          '<div class="bar-group-head">' +
+            '<span class="bar-metric-name">' + esc(b.label) + "</span>" +
+            '<span class="bar-delta ' + dToneClass + '">' + esc(b.delta) + "</span>" +
+          "</div>" +
+          '<div class="bar-pair">' +
+            '<div class="bar-line">' +
+              '<span class="bar-arm">Factory</span>' +
+              '<div class="bar-track" aria-hidden="true"><div class="bar-fill fill-factory' + (b.factory === 0 ? " is-zero" : "") + '" style="width:' + fPct + '%"></div></div>' +
+              '<span class="bar-val">' + esc(b.fText) + "</span>" +
+            "</div>" +
+            '<div class="bar-line">' +
+              '<span class="bar-arm">Latest</span>' +
+              '<div class="bar-track" aria-hidden="true"><div class="bar-fill ' + lFillClass + (b.latest === 0 ? " is-zero" : "") + '" style="width:' + lPct + '%"></div></div>' +
+              '<span class="bar-val">' + esc(b.lText) + "</span>" +
+            "</div>" +
+          "</div>" +
+        "</div>"
+      );
+    }).join("");
   }
 
   function renderEvidenceBody(item, includeHeader) {
@@ -977,14 +1301,45 @@
         "</div>"
       : "";
 
+    var hasWarn = item.bars.some(function (b) { return b.tone === "warn" || b.tone === "fail"; });
+    var chartHtml =
+      '<div class="chart-panel" role="group" aria-label="' + esc(item.chartTitle) + '">' +
+        '<div class="chart-head">' +
+          '<span class="chart-title">' + esc(item.chartTitle) + "</span>" +
+          '<span class="legend">' +
+            '<span class="legend-item"><i class="swatch swatch-factory"></i>Factory</span>' +
+            '<span class="legend-item"><i class="swatch swatch-win"></i>Latest</span>' +
+            (hasWarn ? '<span class="legend-item"><i class="swatch swatch-warn"></i>Slower / lower</span>' : "") +
+          "</span>" +
+        "</div>" +
+        renderBarsHtml(item.bars) +
+      "</div>";
+
     return (
       headerHtml +
       '<p class="ins-summary">' + esc(item.summary) + "</p>" +
+      chartHtml +
       '<div class="kpi-grid">' + kpisHtml + "</div>" +
       '<div class="downside-box ' + esc(item.downsideTone) + '"><strong>Honest downside:</strong> ' + esc(item.downside) + "</div>" +
       '<p class="guidance"><strong>Bottom line:</strong> ' + esc(item.guidance) + "</p>" +
       '<div class="tech-note"><span>' + esc(item.mechanism) + "</span><span>" + esc(item.defaultState) + "</span></div>"
     );
+  }
+
+  function renderSummaryCharts() {
+    if (!summaryChartsEl) return;
+    summaryChartsEl.innerHTML = SUMMARY_CHARTS.map(function (c) {
+      return (
+        '<article class="chart-card">' +
+          '<div class="chart-card-head">' +
+            '<h3 class="chart-card-title">' + esc(c.title) + "</h3>" +
+            '<span class="chart-card-sub">' + esc(c.sub) + "</span>" +
+          "</div>" +
+          renderBarsHtml(c.bars) +
+          '<div class="chart-card-foot">' + esc(c.foot) + "</div>" +
+        "</article>"
+      );
+    }).join("");
   }
 
   function renderAll() {
@@ -1013,6 +1368,7 @@
     }).join("");
 
     inspectorEl.innerHTML = renderEvidenceBody(FEATURES[selectedIndex], true);
+    renderSummaryCharts();
 
     var triggers = listEl.querySelectorAll(".feature-trigger");
     triggers.forEach(function (btn, idx) {
