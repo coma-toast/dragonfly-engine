@@ -60,6 +60,8 @@ def _make_fixture(monkeypatch, drafter_returns_uid):
         total_prompt_tokens=0,
     )
     sched._dflash_bind_uid = Scheduler._dflash_bind_uid.__get__(sched, Scheduler)
+    sched._bind_repo_ngram_uid = Scheduler._bind_repo_ngram_uid.__get__(sched, Scheduler)
+    sched._release_repo_ngram_uid = Scheduler._release_repo_ngram_uid.__get__(sched, Scheduler)
 
     request = SimpleNamespace(
         request_id="req-long-text",

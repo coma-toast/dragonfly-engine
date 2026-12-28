@@ -970,6 +970,7 @@ def test_admin_stats_fallbacks_and_serving_research_rerope_vs_fast_path(
         is_diffusion_model = False
         specprefill_draft_path = None
         is_running = True
+        unsupported_request_fields = ()
         cache_config = ModelCacheConfig.from_cache_list(
             [KVCache(), RotatingKVCache(max_size=128)]
             if is_hybrid

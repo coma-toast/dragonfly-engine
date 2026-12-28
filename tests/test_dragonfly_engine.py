@@ -1106,6 +1106,7 @@ def test_kv_lookup_multihop_server_tool_loop_and_gemma4_dict_args(tmp_path: Path
         is_diffusion_model = False
         specprefill_draft_path = None
         is_running = True
+        unsupported_request_fields = ()
 
         async def start(self):
             return None
