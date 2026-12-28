@@ -277,14 +277,24 @@ def _repair_json_value(val: str) -> Optional[Any]:
 
     Rewrites closing brackets that do not match the innermost open bracket
     (a common small-model slip, e.g. closing an array with "}"), drops
-    closers with no matching opener, terminates an unclosed string, and
-    appends missing closers.  Returns the parsed value, or None when the
-    repaired text still fails to parse.
+    closers with no matching opener, strips trailing commas outside strings,
+    terminates an unclosed string, and appends missing closers. Returns the
+    parsed value, or None when the repaired text still fails to parse.
     """
     out: List[str] = []
     stack: List[str] = []
+    comma_indices: set[int] = set()
     in_string = False
     escaped = False
+
+    def _drop_trailing_comma() -> None:
+        idx = len(out) - 1
+        while idx >= 0 and out[idx].isspace():
+            idx -= 1
+        if idx in comma_indices:
+            comma_indices.remove(idx)
+            out[idx] = ""
+
     for ch in val:
         if in_string:
             out.append(ch)
@@ -298,17 +308,22 @@ def _repair_json_value(val: str) -> Optional[Any]:
         if ch == '"':
             in_string = True
             out.append(ch)
+        elif ch == ",":
+            comma_indices.add(len(out))
+            out.append(ch)
         elif ch in "[{":
             stack.append("]" if ch == "[" else "}")
             out.append(ch)
         elif ch in "]}":
             if stack:
+                _drop_trailing_comma()
                 out.append(stack.pop())
         else:
             out.append(ch)
     if in_string:
         out.append('"')
     while stack:
+        _drop_trailing_comma()
         out.append(stack.pop())
     try:
         return json.loads("".join(out), strict=False)
@@ -405,17 +420,24 @@ def _coerce_param_value(val: str, key: str, props: dict, func_name: str) -> Any:
         lowered = val.strip().lower()
         if lowered in ("true", "false"):
             return lowered == "true"
-    if ptype.startswith(_SCHEMA_INT_PREFIXES):
-        try:
-            return int(val.strip())
-        except ValueError:
-            pass
-    elif ptype.startswith(("num", "float")):
-        try:
-            num = float(val.strip())
-            return int(num) if num == int(num) else num
-        except (ValueError, OverflowError):
-            pass
+    if ptype.startswith(_SCHEMA_INT_PREFIXES) or ptype.startswith(("num", "float")):
+        stripped = val.strip()
+        unquoted = (
+            stripped[1:-1].strip()
+            if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"'
+            else stripped
+        )
+        if ptype.startswith(_SCHEMA_INT_PREFIXES):
+            try:
+                return int(unquoted)
+            except ValueError:
+                pass
+        else:
+            try:
+                num = float(unquoted)
+                return int(num) if num == int(num) else num
+            except (ValueError, OverflowError):
+                pass
     is_container = _is_container_type(ptype)
     try:
         decoded = json.loads(val, strict=False)
@@ -846,11 +868,17 @@ _XML_PARAMETER_OPEN_RE = re.compile(r"<parameter=([\w.-]+)>")
 _PARAMETER_OPEN_LOST_GT_RE = re.compile(
     r"<parameter=([\w.-]+)=?(?=\s*(?:</parameter>|</function>|$))"
 )
+_PARAMETER_OPEN_WS_GT_RE = re.compile(r"<parameter=([\w.-]+)[ \t]+>")
+_PARAMETER_OPEN_EQ_VALUE_RE = re.compile(
+    r"<parameter=([\w.-]+)=([^\r\n<>]+)(?=\r?\n|\s*</parameter>)"
+)
 
 
 def repair_parameter_open_tags(text: str) -> str:
-    """Restore ``<parameter=name>`` for empty parameters that lost their ``>``."""
-    return _PARAMETER_OPEN_LOST_GT_RE.sub(r"<parameter=\1>", text)
+    """Restore ``<parameter=name>`` for empty, spaced, or ``=``-delimited tags."""
+    text = _PARAMETER_OPEN_LOST_GT_RE.sub(r"<parameter=\1>", text)
+    text = _PARAMETER_OPEN_WS_GT_RE.sub(r"<parameter=\1>", text)
+    return _PARAMETER_OPEN_EQ_VALUE_RE.sub(r"<parameter=\1>\2", text)
 
 
 def _iter_xml_parameters(params_text: str) -> Iterator[Tuple[str, str]]:
@@ -2497,44 +2525,77 @@ def _opens_call(payload: str, tools: Optional[List]) -> bool:
 
 
 _LOST_HEADER_CLOSE_RE = re.compile(r"<function=([^\s<>]+)\r?\n\s*</parameter>")
+_DRIFT_WRAP_OPEN_RE = re.compile(r"(?:<\s*)?function_calls\s*>")
+_DRIFT_WRAP_CLOSE_RE = re.compile(r"(?:</\s*function_calls\s*>)?\s*\Z")
 _DRIFT_HEAD_RE = re.compile(
-    r'<invoke name="([^"\s<>]+)">|<([^\s<>/="]+)>|function=([^\s<>]+)>'
+    r'<\s*invoke\s+name="([^"\s<>]+)"\s*>|(?:<\s*)?function=([^\s<>]+)\s*>|<\s*([^\s<>/="]+)\s*>'
 )
 _DRIFT_PARAMETER_RE = re.compile(
-    r'<parameter name="([^"\s<>]+)">|<parameter=([^\s<>]+)>'
+    r'<\s*parameter\s+name="([^"\s<>]+)"\s*>|<\s*parameter=([^\s<>]+)\s*>'
 )
+_DRIFT_PARAM_CLOSE_RE = re.compile(r"</\s*parameter\s*>")
+_DRIFT_INVOKE_CLOSE_RE = re.compile(r"</\s*invoke\s*>")
+_DRIFT_FUNC_CLOSE_RE = re.compile(r"</\s*function\s*>")
+_DRIFT_NESTED_INVOKE_RE = re.compile(r"<\s*invoke\b")
 
 
 def _read_drifted_calls(
-    body: str, names: set[str]
+    body: str, names: set[str], *, closed_outer: bool = False
 ) -> list[tuple[str, list[tuple[str, str]]]] | None:
     calls = []
-    wrapped = body.startswith("function_calls>")
-    pos = _skip_ws(body, len("function_calls>")) if wrapped else 0
+    all_short_params = True
+    wrap = _DRIFT_WRAP_OPEN_RE.match(body)
+    wrapped = wrap is not None
+    pos = _skip_ws(body, wrap.end()) if wrap else 0
     while head := _DRIFT_HEAD_RE.match(body, pos):
         name = head[1] or head[2] or head[3]
-        if wrapped == bool(head[3]) or (head[2] and name not in names):
+        if head[3] and (not wrapped or name not in names):
             return None
         parameters = []
         pos = _skip_ws(body, head.end())
         while parameter := _DRIFT_PARAMETER_RE.match(body, pos):
-            end = body.find(_XML_PARAMETER_CLOSE, parameter.end())
-            value = body[parameter.end() : end]
-            if end < 0 or "<parameter" in value or "<invoke" in value:
+            param_close = _DRIFT_PARAM_CLOSE_RE.search(body, parameter.end())
+            if param_close is None:
+                return None
+            value = body[parameter.end() : param_close.start()]
+            if (
+                "<parameter" in value
+                or _DRIFT_PARAMETER_RE.search(value)
+                or _DRIFT_NESTED_INVOKE_RE.search(value)
+            ):
                 return None
             if parameter[2]:
                 value = value.removeprefix("\n").removesuffix("\n")
+            else:
+                all_short_params = False
             parameters.append((parameter[1] or parameter[2], value))
-            pos = _skip_ws(body, end + len(_XML_PARAMETER_CLOSE))
-        close = f"</{name}>" if head[2] else "</invoke>" if head[1] else "</function>"
-        if body.startswith(close, pos):
-            pos = _skip_ws(body, pos + len(close))
-        elif not head[2]:
+            pos = _skip_ws(body, param_close.end())
+        if head[1]:
+            close_match = _DRIFT_INVOKE_CLOSE_RE.match(body, pos)
+        elif head[2]:
+            close_match = _DRIFT_FUNC_CLOSE_RE.match(body, pos)
+        else:
+            close_match = re.match(rf"</\s*{re.escape(name)}\s*>", body[pos:])
+        if close_match is not None:
+            pos = _skip_ws(body, pos + len(close_match.group(0)) if head[3] else close_match.end())
+        elif not head[3]:
             return None
         calls.append((name, parameters))
         if not wrapped:
             break
-    if body[pos:].rstrip() not in (("", "</function_calls>") if wrapped else ("",)):
+    if not calls:
+        return None
+    if wrapped:
+        if _DRIFT_WRAP_CLOSE_RE.match(body, pos) is None:
+            return None
+    elif body[pos:].strip():
+        return None
+    if (
+        closed_outer
+        and not wrapped
+        and body.startswith("<function=")
+        and all_short_params
+    ):
         return None
     return calls
 
@@ -2587,6 +2648,24 @@ def _in_code_example(text: str, index: int) -> bool:
     return indented or "```" in before or "~~~" in before
 
 
+def _recover_drifted_qwen_body(
+    body: str, tools: list, *, closed_outer: bool
+) -> list[ToolCall] | None:
+    schemas = {
+        t["function"]["name"]: t["function"].get("parameters") or {}
+        for t in tools
+        if isinstance(t, dict) and "function" in t
+    }
+    drifted = _read_drifted_calls(body, set(schemas), closed_outer=closed_outer)
+    if not drifted:
+        return None
+    calls = [
+        _strict_call(name, parameters, schemas[name]) if name in schemas else None
+        for name, parameters in drifted
+    ]
+    return calls if calls and None not in calls else None
+
+
 def _recover_trailing_qwen_calls(
     text: str, tools: list, finish_reason: str
 ) -> tuple[int, list[ToolCall]] | None:
@@ -2608,20 +2687,14 @@ def _recover_trailing_qwen_calls(
         return None
     body = _skip_ws(text, start + len("<tool_call>"))
     end = text.find("</tool_call>", body)
+    closed_outer = end >= 0
     end = len(text) if end < 0 else end
     if text[end:].removeprefix("</tool_call>").strip():
         return None
-    schemas = {
-        t["function"]["name"]: t["function"].get("parameters") or {}
-        for t in tools
-        if isinstance(t, dict) and "function" in t
-    }
-    drifted = _read_drifted_calls(text[body:end].rstrip(), set(schemas)) or []
-    calls = [
-        _strict_call(name, parameters, schemas[name]) if name in schemas else None
-        for name, parameters in drifted
-    ]
-    return (start, calls) if calls and None not in calls else None
+    calls = _recover_drifted_qwen_body(
+        text[body:end].rstrip(), tools, closed_outer=closed_outer
+    )
+    return (start, calls) if calls else None
 
 
 def parse_qwen_tool_calls(
@@ -2712,7 +2785,16 @@ def parse_qwen_tool_calls(
                 + f"<function={header[1]}>"
                 + envelope[cut + len(header[0]) :]
             )
-        if (
+        drifted_calls = (
+            _recover_drifted_qwen_body(
+                text[function_start : found[0]].rstrip(), tools, closed_outer=True
+            )
+            if paired and found is not None and not _in_code_example(text, start)
+            else None
+        )
+        if drifted_calls is not None:
+            parsed = drifted_calls
+        elif (
             paired
             and found
             and text.startswith(_XML_FUNCTION_OPEN, function_start)
