@@ -349,6 +349,9 @@ class MockEnginePool:
     def get_model_ids(self) -> List[str]:
         return [m["id"] for m in self._models]
 
+    def get_loaded_model_ids(self) -> List[str]:
+        return [m["id"] for m in self._models if m["loaded"]]
+
     def get_status(self) -> Dict[str, Any]:
         return {
             "models": self._models,
@@ -2552,6 +2555,34 @@ class TestTokenizeEndpoints:
         assert response.status_code == 200
         assert response.json() == {"prompt": "<decoded:3 tokens>"}
         assert mock_engine_pool.release_calls == ["test-model"]
+
+    def test_omitted_model_reuses_sole_loaded_model_instead_of_unloaded_default(
+        self, client, mock_engine_pool
+    ):
+        from omlx.server import _server_state
+
+        mock_engine_pool._models = [
+            {"id": "unloaded-default", "loaded": False, "pinned": False, "size": 1000},
+            {"id": "sole-loaded-model", "loaded": True, "pinned": False, "size": 1000},
+        ]
+        prev_default = _server_state.default_model
+        _server_state.default_model = "unloaded-default"
+        try:
+            tok_resp = client.post(
+                "/tokenize",
+                json={"prompt": "hello world", "add_special_tokens": False},
+            )
+            assert tok_resp.status_code == 200
+            assert mock_engine_pool.get_engine_calls[-1]["model_id"] == "sole-loaded-model"
+
+            detok_resp = client.post(
+                "/detokenize",
+                json={"tokens": [1, 100, 101]},
+            )
+            assert detok_resp.status_code == 200
+            assert mock_engine_pool.get_engine_calls[-1]["model_id"] == "sole-loaded-model"
+        finally:
+            _server_state.default_model = prev_default
 
     @pytest.mark.parametrize(
         ("tokens", "status", "param"),

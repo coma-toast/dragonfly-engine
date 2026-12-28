@@ -9116,6 +9116,20 @@ async def _tokenize_chat_messages(
         raise
 
 
+def _resolve_tokenizer_model(requested_model: str | None) -> str | None:
+    if requested_model is not None:
+        return requested_model
+    pool = _server_state.engine_pool
+    if pool is None:
+        return None
+    loaded = pool.get_loaded_model_ids()
+    if not loaded or _server_state.default_model in loaded:
+        return _server_state.default_model
+    if len(loaded) == 1:
+        return loaded[0]
+    return _server_state.default_model
+
+
 @app.post("/tokenize", response_model=TokenizeResponse)
 @app.post("/v1/tokenize", response_model=TokenizeResponse)
 async def tokenize(
@@ -9148,12 +9162,13 @@ async def tokenize(
         )
 
     lease = _LLMEngineLease()
+    target_model = _resolve_tokenizer_model(request.model)
     try:
         engine = await get_engine_for_model(
-            request.model, lease=lease, allow_embedding=True
+            target_model, lease=lease, allow_embedding=True
         )
         await _raise_if_llm_lease_abort_requested(lease)
-        resolved_model = _serving_model_id(lease, request.model)
+        resolved_model = _serving_model_id(lease, target_model)
         if isinstance(engine, EmbeddingEngine):
             if isinstance(request, TokenizeChatRequest):
                 raise InvalidRequestError(
@@ -9161,12 +9176,12 @@ async def tokenize(
                     "'prompt' instead of 'messages'.",
                     field="messages",
                 )
-            tokenizer = _embedding_tokenizer(engine, request.model or resolved_model)
+            tokenizer = _embedding_tokenizer(engine, target_model or resolved_model)
             token_ids, token_strs = await engine.run_tokenizer(
                 lambda: _encode_prompt(tokenizer, request)
             )
             max_model_len = engine.max_input_tokens(
-                get_embedding_max_length(request.model or resolved_model)
+                get_embedding_max_length(target_model or resolved_model)
             )
         else:
             tokenizer = engine.tokenizer
@@ -9181,7 +9196,7 @@ async def tokenize(
                 )
             else:
                 token_ids, token_strs = _encode_prompt(tokenizer, request)
-            max_model_len = get_max_context_window(request.model or resolved_model)
+            max_model_len = get_max_context_window(target_model or resolved_model)
         return TokenizeResponse(
             count=len(token_ids),
             max_model_len=max_model_len,
@@ -9206,14 +9221,15 @@ async def detokenize(
         )
 
     lease = _LLMEngineLease()
+    target_model = _resolve_tokenizer_model(request.model)
     try:
         engine = await get_engine_for_model(
-            request.model, lease=lease, allow_embedding=True
+            target_model, lease=lease, allow_embedding=True
         )
         await _raise_if_llm_lease_abort_requested(lease)
         if isinstance(engine, EmbeddingEngine):
             tokenizer = _embedding_tokenizer(
-                engine, request.model or _serving_model_id(lease, request.model)
+                engine, target_model or _serving_model_id(lease, target_model)
             )
             prompt = await engine.run_tokenizer(
                 lambda: _decode_token_ids(tokenizer, request.tokens, len(tokenizer))
