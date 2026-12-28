@@ -6431,3 +6431,101 @@ def test_think_tags_in_the_answer_survive_for_leading_thinking_models(
     cleaned, calls = parse_tool_calls("Strip ``<think>...</think>`` spans.", tok, None)
     assert calls is None
     assert cleaned == expected
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "`",
+        "```",
+        "</tool_call",
+    ],
+    ids=["single_backtick", "triple_backtick", "truncated_close_tag"],
+)
+def test_qwen_slipped_outer_close_after_complete_function_is_recovered(tail):
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"],
+                },
+            },
+        }
+    ]
+    cmd = (
+        "wc -c /tmp/routing_a.py; "
+        "python3 -c \"import ast; ast.parse(open('/tmp/routing_a.py').read()); "
+        "print('syntax ok')\" 2>&1 | tail -1; tail -3 /tmp/routing_a.py"
+    )
+    text = f"<tool_call>\n<function=bash>\n<parameter=command>\n{cmd}\n</parameter>\n</function>{tail}"
+    tokenizer = _qwen_parser_tokenizer("mlx_vlm.tools.parsers.qwen3_coder")
+    extraction = extract_tool_calls_with_thinking(
+        "", text, tokenizer, tools, finish_reason="stop"
+    )
+    assert extraction.parse_errors == ()
+    assert extraction.cleaned_text == ""
+    assert len(extraction.tool_calls) == 1
+    assert extraction.tool_calls[0].function.name == "bash"
+    assert json.loads(extraction.tool_calls[0].function.arguments) == {"command": cmd}
+
+
+def test_qwen_drifted_call_with_trailing_backtick_is_recovered():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"],
+                },
+            },
+        }
+    ]
+    text = "<tool_call>\n< function=bash>\n<parameter=command>\npwd\n</parameter>\n</function>`"
+    tokenizer = _qwen_parser_tokenizer("mlx_vlm.tools.parsers.qwen3_coder")
+    extraction = extract_tool_calls_with_thinking(
+        "", text, tokenizer, tools, finish_reason="stop"
+    )
+    assert extraction.parse_errors == ()
+    assert extraction.cleaned_text == ""
+    assert len(extraction.tool_calls) == 1
+    assert json.loads(extraction.tool_calls[0].function.arguments) == {"command": "pwd"}
+
+
+@pytest.mark.parametrize(
+    ("tail", "finish_reason"),
+    [
+        (" let me check", "stop"),
+        ("`", "length"),
+    ],
+    ids=["trailing_prose", "length_finish"],
+)
+def test_qwen_slipped_outer_close_rejects_prose_and_length_truncation(
+    tail, finish_reason
+):
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"],
+                },
+            },
+        }
+    ]
+    text = f"<tool_call>\n<function=bash>\n<parameter=command>\npwd\n</parameter>\n</function>{tail}"
+    tokenizer = _qwen_parser_tokenizer("mlx_vlm.tools.parsers.qwen3_coder")
+    extraction = extract_tool_calls_with_thinking(
+        "", text, tokenizer, tools, finish_reason=finish_reason
+    )
+    assert extraction.tool_calls is None
+    assert extraction.parse_errors == ("incomplete",)
