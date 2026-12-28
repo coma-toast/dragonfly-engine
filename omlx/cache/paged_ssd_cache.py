@@ -1428,6 +1428,11 @@ class PagedSSDCacheIndex:
                 return None
             return self._rooted.get(block_hash, True)
 
+    def has_children(self, block_hash: bytes) -> bool:
+        """Return whether another indexed block references block_hash as parent."""
+        with self._lock:
+            return block_hash in self._children
+
     def get_eviction_candidate(self) -> PagedSSDBlockMetadata | None:
         """Return the oldest chain-tail entry to evict next."""
         with self._lock:
@@ -1663,6 +1668,32 @@ class GDNCheckpointIndex:
                 if metadata is not None:
                     result.append(metadata)
             return result
+
+    def get_eviction_candidate(
+        self, blocks: PagedSSDCacheIndex | None = None
+    ) -> tuple[GDNCheckpointMetadata | None, int]:
+        """Return the oldest sidecar in the lowest eviction tier."""
+        with self._lock:
+            best_meta: GDNCheckpointMetadata | None = None
+            best_tier = 3
+            for key in self._lru:
+                metadata = self._index.get(key)
+                if metadata is None:
+                    continue
+                if blocks is not None and not blocks.contains(
+                    metadata.source_block_hash
+                ):
+                    return metadata, 0
+                tier = (
+                    1
+                    if blocks is None
+                    or not blocks.has_children(metadata.source_block_hash)
+                    else 2
+                )
+                if tier < best_tier:
+                    best_meta = metadata
+                    best_tier = tier
+            return best_meta, best_tier
 
     def sort_lru_by_last_access(self) -> None:
         with self._lock:
@@ -3059,6 +3090,23 @@ class PagedSSDCacheManager(CacheManager):
                     source_block_hash, signature_digest
                 )
             return False
+
+    def touch_gdn_checkpoint(
+        self, source_block_hash: bytes, cache_signature: str
+    ) -> None:
+        """Refresh a sidecar's in-memory LRU position without touching disk."""
+        if self._hot_cache_only or self._cache_dir is None:
+            return
+        if not isinstance(source_block_hash, bytes) or not source_block_hash:
+            return
+        if not isinstance(cache_signature, str):
+            return
+        with self._lock:
+            for candidate in self._gdn_signature_candidates(cache_signature):
+                digest = self._gdn_signature_digest(candidate)
+                if self._gdn_sidecar_index.contains(source_block_hash, digest):
+                    self._gdn_sidecar_index.touch(source_block_hash, digest)
+                    return
 
     def forget_gdn_checkpoint(
         self, source_block_hash: bytes, cache_signature: str
@@ -5386,24 +5434,28 @@ class PagedSSDCacheManager(CacheManager):
                 break
 
             block_candidate = self._directory_index.get_eviction_candidate()
-            sidecars = self._gdn_sidecar_index.get_lru_entries(1)
-            if block_candidate is None and not sidecars:
+            sidecar_candidate, sidecar_tier = (
+                self._gdn_sidecar_index.get_eviction_candidate(self._directory_index)
+            )
+            if block_candidate is None and sidecar_candidate is None:
                 break
 
-            block_unrooted = (
-                block_candidate is not None
-                and self._directory_index.get_rooted(block_candidate.block_hash)
-                is False
-            )
-            if sidecars and (
+            if block_candidate is None:
+                block_tier = 3
+            elif self._directory_index.get_rooted(block_candidate.block_hash) is False:
+                block_tier = 0
+            elif not self._directory_index.has_children(block_candidate.block_hash):
+                block_tier = 1
+            else:
+                block_tier = 2
+
+            if sidecar_candidate is not None and (
                 block_candidate is None
-                or (
-                    not block_unrooted
-                    and sidecars[0].last_access < block_candidate.last_access
-                )
+                or (sidecar_tier, sidecar_candidate.last_access)
+                < (block_tier, block_candidate.last_access)
             ):
                 source_index = self._gdn_sidecar_index
-                metadata = source_index.remove_key(sidecars[0].key)
+                metadata = source_index.remove_key(sidecar_candidate.key)
             else:
                 # Only the owner's view can serve the block again if its
                 # unlink fails, so restore through that view.

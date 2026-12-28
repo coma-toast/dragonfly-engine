@@ -823,7 +823,7 @@ def test_kv_index_tail2_canonicalizer_immutable_prefix_and_admin_api(
     )
     assert first.deflated_count == 3
     assert first.tokens_saved > 0
-    runtime.record_deflation(first.tokens_saved)
+    runtime.record_deflation(first.tokens_saved, first.deflated_count)
 
     tool_msgs = [m for m in first.messages if m["role"] == "tool"]
     assert len(tool_msgs) == 5
@@ -910,6 +910,7 @@ def test_kv_index_tail2_canonicalizer_immutable_prefix_and_admin_api(
             assert set(stats.keys()) == _EXPECTED_KV_INDEX_STATS_KEYS
             assert stats["enabled"] is True
             assert stats["entries_count"] == 3
+            assert stats["kv_index_hits_path_a"] == 3
             assert stats["kv_index_hits_path_a_plus"] == 1
             assert stats["kv_index_tokens_saved"] >= first.tokens_saved
             assert isinstance(stats["kv_index_fallbacks_to_path_a"], dict)

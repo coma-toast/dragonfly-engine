@@ -1264,3 +1264,99 @@ def test_split_tail_two_turns_back_drops_its_sidecar(tmp_path):
     finally:
         boundary.shutdown()
         ssd.close()
+
+
+def test_split_gdn_shared_ancestor_survives_leaf_eviction(tmp_path):
+    """Ancestor GDN sidecars survive leaf eviction and stay restorable."""
+    cache_dir = tmp_path / "cache"
+    paged = PagedCacheManager(
+        block_size=BLOCK_SIZE,
+        max_blocks=200,
+        model_name="hybrid-model",
+        initial_blocks=200,
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=cache_dir,
+        max_size_bytes=96 * 1024,
+        expected_model_name="hybrid-model",
+        expected_num_layers=2,
+        expected_block_size=BLOCK_SIZE,
+        expected_layer_cache_types=LAYER_TYPES,
+        gdn_ssd_split_enabled=True,
+    )
+    boundary = BoundarySnapshotSSDStore(cache_dir, pending_max_bytes=1024**2)
+    prefix = BlockAwarePrefixCache(
+        model=_HybridModel(),
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+        gdn_ssd_split_enabled=True,
+    )
+    prefix.set_gdn_checkpoint_loader(boundary.load_file)
+    signature = ssd.gdn_cache_signature_for(
+        model_name="hybrid-model",
+        num_layers=2,
+        block_size=BLOCK_SIZE,
+        layer_cache_types=LAYER_TYPES,
+    )
+
+    def store_branch(request_id, tokens, boundaries):
+        for tc in boundaries:
+            extracted = _hybrid_extracted(tc, float(tc))
+            assert boundary.save(
+                request_id,
+                tc,
+                [MagicMock()],
+                lambda _snapshot, extracted=extracted: (extracted, None),
+            )
+        provider = _BoundarySnapshotProvider(
+            boundary,
+            request_id,
+            boundaries[:-1],
+            {},
+            paged_ssd_manager=ssd,
+        )
+        stored = prefix.store_cache(
+            request_id,
+            tokens,
+            _hybrid_extracted(len(tokens), float(len(tokens))),
+            boundary_snapshots=provider,
+        )
+        assert stored is not None
+        hashes = _block_hashes(prefix, stored)
+        paged.release_for_eviction(stored.block_ids)
+        return hashes
+
+    try:
+        shared = list(range(2 * BLOCK_SIZE))
+        base_hashes = store_branch("shared-base", shared, [4, 8])
+        assert len(base_hashes) == 2
+
+        # Create enough leaf extensions with unique suffixes to exceed the SSD
+        # budget and force eviction while the shared [B0, B1] prefix has children.
+        leaf_hashes = []
+        for idx in range(25):
+            branch_tokens = shared + [1000 + idx * 10 + j for j in range(4)]
+            h = store_branch(f"leaf-{idx}", branch_tokens, [4, 8, 12])
+            if len(h) == 3:
+                leaf_hashes.append(h[-1])
+
+        assert ssd.has_gdn_checkpoint(base_hashes[0], signature)
+        assert ssd.has_gdn_checkpoint(base_hashes[1], signature)
+        evicted_leaves = [
+            lh for lh in leaf_hashes if not ssd.has_gdn_checkpoint(lh, signature)
+        ]
+        assert evicted_leaves
+
+        hit_table, remaining = prefix.fetch_cache(
+            "task-2", shared + [9001, 9002]
+        )
+        assert hit_table is not None
+        assert hit_table.num_tokens == 2 * BLOCK_SIZE
+        assert remaining == [9001, 9002]
+        restored = prefix.reconstruct_cache(hit_table)
+        assert restored is not None
+        assert restored[0].keys_and_values()[0].shape[2] == 2 * BLOCK_SIZE
+        prefix.release_cache("task-2")
+    finally:
+        boundary.shutdown()
+        ssd.close()

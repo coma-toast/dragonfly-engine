@@ -675,6 +675,7 @@ class KVIndexRuntime:
         )
         self._resolver = resolver if resolver is not None else StubResolver(self._index)
         self._deflation_tokens_saved = 0
+        self._deflation_hits_path_a = 0
         self._kv_index_hits_path_a_plus = 0
         self._kv_index_hits_path_b = 0
         self._kv_index_fallbacks_to_path_a: dict[str, int] = {}
@@ -690,12 +691,15 @@ class KVIndexRuntime:
         """Return the backing StubResolver."""
         return self._resolver
 
-    def record_deflation(self, tokens_saved: int) -> None:
-        """Accumulate prompt tokens saved by stateless tail-2 deflation."""
-        if tokens_saved <= 0:
+    def record_deflation(self, tokens_saved: int, deflated_count: int = 0) -> None:
+        """Accumulate prompt tokens saved and Path A hits from tail-2 deflation."""
+        if tokens_saved <= 0 and deflated_count <= 0:
             return
         with self._lock:
-            self._deflation_tokens_saved += tokens_saved
+            if tokens_saved > 0:
+                self._deflation_tokens_saved += tokens_saved
+            if deflated_count > 0:
+                self._deflation_hits_path_a += int(deflated_count)
 
     def record_path_a_plus_hit(self) -> None:
         """Increment the Path A+ SpecPrefill hit counter."""
@@ -732,6 +736,7 @@ class KVIndexRuntime:
         resolver_metrics = self._resolver.metrics()
         with self._lock:
             deflation_saved = self._deflation_tokens_saved
+            deflation_hits = self._deflation_hits_path_a
             hits_a_plus = self._kv_index_hits_path_a_plus
             hits_b = self._kv_index_hits_path_b
             fallbacks = dict(self._kv_index_fallbacks_to_path_a)
@@ -749,7 +754,9 @@ class KVIndexRuntime:
             "max_entries": int(index_stats["max_entries"]),
             "max_meta_bytes": int(index_stats["max_meta_bytes"]),
             "detached_ssd_bytes": detached_bytes,
-            "kv_index_hits_path_a": int(resolver_metrics["kv_index_hits_path_a"]),
+            "kv_index_hits_path_a": (
+                int(resolver_metrics["kv_index_hits_path_a"]) + deflation_hits
+            ),
             "kv_index_hits_path_a_plus": hits_a_plus,
             "kv_index_hits_path_b": hits_b,
             "kv_index_misses": int(resolver_metrics["kv_index_misses"]),
