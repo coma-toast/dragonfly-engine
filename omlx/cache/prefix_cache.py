@@ -3870,6 +3870,16 @@ class BlockAwarePrefixCache(CacheManager):
                     )
                     return None
 
+                if chosen_idx > 0:
+                    toucher = getattr(
+                        self.paged_ssd_cache, "touch_gdn_checkpoint", None
+                    )
+                    if callable(toucher):
+                        for bid in block_table.block_ids[:chosen_idx]:
+                            anc = self.paged_cache.allocated_blocks.get(bid)
+                            if anc is not None and anc.block_hash:
+                                toucher(anc.block_hash, cache_signature)
+
                 if chosen_idx + 1 < len(all_block_data):
                     self._gdn_checkpoint_walkbacks += (
                         len(all_block_data) - chosen_idx - 1

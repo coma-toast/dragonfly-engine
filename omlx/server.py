@@ -2384,7 +2384,7 @@ def _apply_kv_index_preprocess(
         session_id=session_id,
         ttl_s=float(kv_cfg.ttl_seconds),
     )
-    runtime.record_deflation(canon.tokens_saved)
+    runtime.record_deflation(canon.tokens_saved, canon.deflated_count)
     updated = canon.messages
     if kv_cfg.inline_expand:
         expanded = expand_inline_markers(
