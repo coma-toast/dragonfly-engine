@@ -96,6 +96,19 @@ MODEL_SPECIFIC_PROFILE_FIELDS = (
     "loopcd_skip_thinking",
     "compaction_draft_enabled",
     "compaction_draft_tier2_enabled",
+    "kv_index_enabled",
+    "kv_index_mode",
+    "kv_index_active_tail_turns",
+    "kv_index_server_tool_loop",
+    "kv_index_inline_expand",
+    "kv_index_enable_specprefill_path_a_plus",
+    "kv_index_detached_ssd_fraction",
+    "kv_index_max_hydrated_tokens_per_turn",
+    "kv_index_max_lookups_per_turn",
+    "kv_index_max_expansion_depth",
+    "kv_index_recompute_ratio",
+    "kv_index_stub_max_tokens",
+    "kv_index_ttl_seconds",
 )
 
 # Excluded — never stored in a profile or template.
@@ -108,6 +121,7 @@ EXCLUDED_FROM_PROFILES = frozenset(
         "display_name",
         "description",
         "model_alias",
+        "additional_aliases",
         "model_type_override",
         "active_profile_name",
         "ttl_seconds",
@@ -115,6 +129,7 @@ EXCLUDED_FROM_PROFILES = frozenset(
         "qwen4_ple_ssd_offload",
         "deepseek_v41_engram_ssd_offload",
         "hy4_engram_ssd_offload",
+        "skip_vision_encoder",
         # Architecture-level prefill strategy; explicit per model.
         "deepseek_v41_ced_prefill_enabled",
         # Which other Mac helps depends on this setup, not on the model.
@@ -189,8 +204,13 @@ def normalize_turboquant_kv_bits(value: Any) -> Any:
 
 
 def filter_profile_fields(data: dict[str, Any]) -> dict[str, Any]:
-    """Return a new dict of UNIVERSAL + MODEL_SPECIFIC keys with real values."""
+    """Return a new dict of UNIVERSAL + MODEL_SPECIFIC keys with real values.
+
+    A cleared lora_adapter stays as None, so a profile can turn off the base adapter.
+    """
     filtered = _filter_and_sanitize(data, PROFILE_FIELDS_SET)
+    if "lora_adapter" in data and not data["lora_adapter"]:
+        filtered["lora_adapter"] = None
     if "turboquant_kv_bits" in filtered:
         filtered["turboquant_kv_bits"] = normalize_turboquant_kv_bits(
             filtered["turboquant_kv_bits"]

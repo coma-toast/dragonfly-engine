@@ -42,7 +42,7 @@ Size in GB is about parameters × bits per weight ÷ 8. A 9B model at oQ4 is abo
 ## How it works
 
 1. Reads the model one tensor at a time.
-2. Measures how much each layer suffers from quantization.
+2. Measures how much the bits it plans for each layer change the model's next-token predictions.
 3. Plans the bits. Sensitive tensors get extra bits.
 4. Rounds and writes each tensor.
 
@@ -98,7 +98,8 @@ The code types follow the FITQ specification.
 - **FP4 sources:** DeepSeek V4.1 and ERNIE 5.5 Flash take oQh below oQ4 only.
 - **Inkling 2 Mini:** only the routed experts change. From oQ4 up, the experts the release ships in NVFP4 stay as they are.
 - [MoE expert offload](experimental/MoE_Expert_Offload.md#supported-models) supports oQh v2 builds with trellis experts, including Qwen4 builds with affine expert layers and Inkling 2 builds with NVFP4 expert layers.
-- **Not supported:** mlx-lm, mlx-vlm, Splash, A8 prefill, ANE prefill and cluster tensor parallel.
+- **A8 prefill:** dense Qwen3.5-type builds support it on M5 and newer. The activations are quantized after the input rotation. MoE builds do not support it.
+- **Not supported:** mlx-lm, mlx-vlm, Splash, ANE prefill and cluster tensor parallel.
 - **Older builds:** oQh version 1 models still load.
 
 | Model | Level | Size | oQh v1 KL | oQh KL |
